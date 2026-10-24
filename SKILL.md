@@ -40,6 +40,19 @@ python tests\run_tests.py --filter toolset
 - **换机器**：PDB 里记的是编译机的源码绝对路径；源码搬家后栈上仍有函数名，但源码行/`--source` 会找不到，用 `.srcpath+ <新根>` 或 `--source-path`。
 - **只给 exe 不给 PDB**：能跑、能看导出符号，但没有行号和局部变量（`symbols --symchk` 可确认）。
 
+### 32 位（x86）目标
+
+自带 cdb 是 x64，但可以直接调 32 位进程（走 WOW64）。`report` / `step` / `probe` / `crash` / `attach` / `hang` / `dump` / `replay --dump` 都实测通过，源行、局部变量、崩溃码齐全。
+
+- 工具会自动 `sxd 4000001f`，跳过 `WOW64 breakpoint` 造成的假停（不然第一次 `g` 会停在 `wow64cpu`，看起来像断点没命中）。
+- **唯一限制**：`--ba` 硬件数据断点在 x64 cdb 下会停在 `wow64cpu`，拿不到"谁写的"那条栈（WOW64 的已知行为）。要用数据断点，换 Windows Kits 里的 32 位 cdb：
+
+```bat
+python scripts\cdbg.py --cdb "C:\Program Files (x86)\Windows Kits\10\Debuggers\x86\cdb.exe" run app32.exe --ba "w4 app!g_sink" --cmd "kn 3"
+```
+
+实测会准确停在写点（`app32!bump` 的源码行）。`--cdb` 放子命令前后都行，被 x64 cdb 挡住的提示也会自动打出来。
+
 ## 命令怎么发
 
 所有对 cdb 的调用都走 `scripts\cdbg.py`（参数以 argv 列表交给 cdb，不经过 shell，也不生成临时文件）：

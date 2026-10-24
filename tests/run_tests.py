@@ -1067,6 +1067,24 @@ def t_toolset_matrix():
     check(tested, "一个工具集都没测到")
 
 
+def t_cdb_flag():
+    cdb = SKILL / "cdb-x64" / "cdb.exe"
+    if not cdb.exists():
+        raise Skip("没有自带 cdb")
+    rc, out, err = run_cdbg(["--cdb", str(cdb), "version"], timeout=60)
+    check(rc == 0 and str(cdb) in out, "rc=%s out=%s err=%s" % (rc, out[-200:], err[-200:]))
+    rc, out, err = run_cdbg(["version", "--cdb", str(cdb)], timeout=60)
+    check(rc == 0 and str(cdb) in out, "子命令后置 --cdb 也坏了")
+
+
+def t_x86_ba_hint():
+    exe = build_probe("x86")
+    rc, out, err = run_cdbg(["run", str(exe), "--app", "write-g",
+                             "--ba", "w4 probe32!g_sink",
+                             "--cmd", "kn 2"], timeout=120)
+    check("x86 目标" in err, "没提示 x86 数据断点的限制：%s" % err[-200:])
+
+
 TESTS = [
     ("A", t_exit_clean), ("A", t_bad_exe), ("A", t_session_bad_exe),
     ("A", t_crash_av), ("A", t_crash_throw), ("A", t_crash_abort),
@@ -1101,7 +1119,7 @@ TESTS = [
     ("K", t_probe_expr_sugar), ("K", t_source_context), ("K", t_bp_pass),
     ("K", t_extra_cmd), ("K", t_symserver_env),
     ("L", t_long_path_graceful), ("L", t_special_path), ("L", t_break_on_start),
-    ("M", t_toolset_matrix),
+    ("M", t_toolset_matrix), ("M", t_cdb_flag), ("M", t_x86_ba_hint),
 ]
 
 

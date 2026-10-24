@@ -69,6 +69,35 @@ def _opts(a):
 WOW64_NOISE = "sxd 4000001f"   # x86 目标在 x64 cdb 下的首次断点，静默掉
 
 
+def _is_x86_pe(path):
+    """32 位 PE？用来提示 x86 数据断点的限制。"""
+    try:
+        with open(path, "rb") as fh:
+            if fh.read(2) != b"MZ":
+                return False
+            fh.seek(0x3C)
+            off = int.from_bytes(fh.read(4), "little")
+            fh.seek(off)
+            if fh.read(4) != b"PE\0\0":
+                return False
+            return int.from_bytes(fh.read(2), "little") == 0x14C
+    except OSError:
+        return False
+
+
+def _x86_ba_hint(a, opts):
+    """x64 cdb 下 32 位目标的数据断点会停在 wow64cpu，给出可用的替代。"""
+    if not (getattr(a, "ba", None) or []):
+        return
+    exe = getattr(a, "exe", None)
+    if not exe or not _is_x86_pe(exe):
+        return
+    if "x86" in os.path.basename(os.path.dirname(opts.cdb)).lower():
+        return
+    _err("提示：x86 目标的 --ba 在 x64 cdb 下会停在 wow64cpu；"
+         "改用 32 位调试器：--cdb \"C:\\Program Files (x86)\\Windows Kits\\10\\Debuggers\\x86\\cdb.exe\"")
+
+
 def _check_exe(path, label="可执行文件"):
     """路径不存在就直接报错，别让 Popen 用不存在的 cwd 抛栈。"""
     if path and not os.path.isfile(path):
@@ -131,6 +160,7 @@ def _commands_from(a):
 def cmd_run(a):
     if not _check_exe(a.exe):
         return 2
+    _x86_ba_hint(a, _opts(a))
     if a.script and (a.bp or a.cmd or a.on_hit):
         _err("--script 与 --bp/--cmd/--on-hit 不能同时用（脚本会覆盖命令列表）")
         return 2
@@ -407,6 +437,8 @@ def cmd_report(a):
     if a.exe and not a.dump and not _check_exe(a.exe):
         return 2
     opts = _with_exe_sym(_opts(a), getattr(a, "exe", None))
+    if a.exe and not a.dump:
+        _x86_ba_hint(a, opts)
     workdir = None
     if a.dump:
         argv = opts.base_argv() + ["-z", os.path.abspath(a.dump)]
@@ -986,6 +1018,16 @@ def legacy(argv):
 
 def main(argv):
     argv = list(argv or [])
+    # 顶层 --cdb 允许出现在任何位置：先摘出来再分派，
+    # 否则 "cdbg --cdb X version" 会被当成旧写法。
+    cdb_path = None
+    if "--cdb" in argv:
+        idx = argv.index("--cdb")
+        if idx + 1 >= len(argv):
+            _err("--cdb 后面要跟 cdb.exe 路径")
+            return 2
+        cdb_path = argv[idx + 1]
+        del argv[idx:idx + 2]
     if argv and argv[0] == "cdb":
         return raw_passthrough(argv[1:])
     if argv and argv[0] in ("-h", "--help"):
@@ -994,15 +1036,14 @@ def main(argv):
     if argv and argv[0] == "run" and "--" in argv:
         cut = argv.index("--")
         tail, argv = argv[cut + 1:], argv[:cut]
-    cdb_idx = None
-    if "--cdb" in argv:                      # 顶层 --cdb 允许出现在子命令后
-        cdb_idx = argv.index("--cdb")
     if argv and argv[0] in SUBCOMMANDS:
         parser = build_parser()
         a = parser.parse_args(argv)
         if tail:
             a.app = list(getattr(a, "app", []) or []) + tail
-        if cdb_idx is not None and not getattr(a, "cdb", None):
-            a.cdb = argv[cdb_idx + 1]
+        if cdb_path and not getattr(a, "cdb", None):
+            a.cdb = cdb_path
         return a.func(a)
+    if cdb_path:                             # 旧写法自己解析 --cdb
+        argv = ["--cdb", cdb_path] + argv
     return legacy(argv)
