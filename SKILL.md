@@ -12,48 +12,78 @@ description: 用 cdb 调试 MSVC 构建的 Windows exe/dll，无需 Visual Studi
 - 带调试信息的 `.exe` 或 dll（`/Zi` + `/DEBUG`），以及同一次构建产出的 `.pdb`，通常并排放。cdb 通过二进制里记录的路径找 PDB。
 - 或者一个正在运行的 PID。
 - 不需要工程配置、不需要构建系统知识、不生成临时文件。
-- **本 skill 自带它描述的那个调试器**：`cdb-x64\cdb.exe`，当前 10.0.29661.1004。优先用它；`python scripts\cdbg.py version` 确认你实际在跑哪一个。Windows Kits 或 PATH 上的 cdb 只是兜底——老版本在源码行断点上的行为不一样（见下文）。同目录还有 `symchk.exe`（验证 exe 与 PDB 是否同一版，用法见「转储与现场捕获」）。
+- **本 skill 自带它描述的那两个调试器**：`cdb-x64\cdb.exe`（10.0.29661.1004）和 `cdb-x86\cdb.exe`（10.0.17763.132），默认按目标架构自动选（见「编译器、架构和 PDB 兼容性」）。`python scripts\cdbg.py version` 会把两份都列出来；实际用哪个看报告的 `"debugger"` 字段。Windows Kits 或 PATH 上的 cdb 只是兜底——老版本在源码行断点上的行为不一样（见下文）。同目录还有 `symchk.exe`（验证 exe 与 PDB 是否同一版，用法见「转储与现场捕获」）。
 
 符号加载不上：给符号路径加 `--sym <PDB 目录>`；源码路径变过用 `.srcpath+ <源码根>`。
 
-## 编译器和 PDB 兼容性
+## 编译器、架构和 PDB 兼容性
 
-cdb 读的是 PDB 7.0（VS2015 起的统一格式），所以**同一份源码换工具集编译，调试体验一样**。本机实测矩阵：
+### 调试器怎么选（默认自动）
+
+| 目标 | 用哪个调试器 | 依据 |
+|---|---|---|
+| 64 位 exe / 进程 / dump | `cdb-x64` | PE `Machine=0x8664`；minidump `arch=9` |
+| 32 位 exe / 进程 / dump | `cdb-x86` | PE `Machine=0x14C`；minidump `arch=0` |
+| 显式 `--cdb` | 你指定的那个 | 架构错配直接报错，不会静默跑错 |
+
+- exe 读 PE 头；`attach` / `hang` / `dump --pid` 查进程映像路径；`report --dump` / `replay` 读 minidump 的 `SystemInfo.ProcessorArchitecture`。
+- `report --format json` 里有 `"debugger"` 字段，可以确认这次实际用了哪个 cdb。
+- 找不到 `cdb-x86` 时会退回 x64 cdb 的 WOW64 模式并提示；显式 `--cdb` 优先，但 32 位调试器碰 64 位目标会报错（退出码 2）。
+
+### 为什么 32 位目标要用 32 位 cdb
+
+x64 cdb 能调 32 位目标（WOW64），但有四个实打实的代价（本机实测）：
+
+| 现象 | x64 cdb（WOW64 模式） | cdb-x86 |
+|---|---|---|
+| `--ba` 数据断点 | 停在 `wow64cpu`，看不到写点 | 准确停在写它的源码行 |
+| 抓出来的 dump 架构标签 | 标成 **AMD64**（`arch=9`） | 标成 **x86**（`arch=0`） |
+| 模块视图 | 混入 64 位模块（同场景 10 个） | 只有 32 位模块（4 个） |
+| 第一次 `g` | 先撞 `WOW64 breakpoint 0x4000001f` | 没有这个断点 |
+
+所以默认按目标架构选。只有在显式 `--cdb <cdb-x64>` 时才会进 WOW64 模式，那时工具会自动 `sxd 4000001f` 并提示上面这些限制。
+
+回归套件里对应两组测试，可直接复现：
+
+```bat
+python tests\run_tests.py --filter x86
+python tests\run_tests.py --filter dump_arch
+```
+
+### 版本差异（要知情）
+
+| | 版本 | 说明 |
+|---|---|---|
+| `cdb-x64` | 10.0.29661.1004 | 来自 WinDbg 商店包；natvis 15 个 |
+| `cdb-x86` | 10.0.17763.132 | Windows SDK 自带；natvis 11 个，引擎较旧 |
+
+- 两者都读 PDB 7.0：本机用 v141 / v142 / v143 编的 32 位目标，符号、源码行、数据断点都验过。
+- 旧引擎少一些新 natvis 和扩展。要更新就装新版 Windows SDK 的 Debugging Tools，把 `cdb-x86` 目录整个换掉，工具会自动用新的。
+- ARM64 目标没有对应调试器，会明确报不支持。
+
+### 编译器矩阵
+
+同一份源码换工具集编译，调试体验一样（PDB 7.0）：
 
 | 编译器 | 工具集 | 结果 | 说明 |
 |---|---|---|---|
 | VS2017 | 14.16 (v141) | ✅ | 符号、局部、源码行、崩溃栈、行断点全通 |
 | VS2019 | 14.29 (v142) | ✅ | 同上；Qt 5.15.2 `msvc2019` 的 PDB 也能直接读 |
 | VS2022 | 14.37 (v143) | ✅ | 同上（本机默认） |
-| VS2026 | 14.5x | ⚠ 未实测 | 本机没装。PDB 格式没变，但调试器引擎偏旧；若符号加载失败，换 VS2026/新 SDK 自带的 `cdb.exe`（`--cdb <路径>`） |
+| VS2026 | 14.5x | ⚠ 未实测 | 本机没装。PDB 格式没变，但引擎比它旧；若符号加载失败，用 `--cdb` 指到 VS2026/新 SDK 自带的 `cdb.exe` |
 
-回归套件里的 `toolset_matrix` 会自动编译**本机装了的每一代工具集**并检查行号——装了新 VS 后跑一次就知道兼不兼容：
+`toolset_matrix` 会自动编译**本机装了的每一代工具集**并检查行号：
 
 ```bat
 python tests\run_tests.py --filter toolset
 ```
 
-其他已验证的边界：
+### 其他已验证的边界
 
-- **x86 目标**：x64 cdb 调试 32 位进程时会先撞一个 `WOW64 breakpoint`（0x4000001f）。工具自动 `sxd 4000001f` 静默掉，否则第一次 `g` 会停在 wow64cpu 里，看起来像"断点没命中"。
-- **PDB 变体**：`/Zi`、`/Z7`（调试信息先进 obj）、`/DEBUG:FASTLINK` 都能正常读；FASTLINK 的 PDB 拷到别的机器后如果中间文件缺失会退化，这是链接器的限制。
-- **换机器**：PDB 里记的是编译机的源码绝对路径；源码搬家后栈上仍有函数名，但源码行/`--source` 会找不到，用 `.srcpath+ <新根>` 或 `--source-path`。
+- **PDB 变体**：`/Zi`、`/Z7`（调试信息先留在 obj）、`/DEBUG:FASTLINK` 都能读；FASTLINK 的 PDB 换机器后如果中间文件缺失会退化，这是链接器的限制。
+- **换机器**：PDB 里记的是编译机的源码绝对路径；源码搬家后栈上仍有函数名，但源码行和 `--source` 找不到，用 `.srcpath+ <新根>` 或 `--source-path`。
 - **只给 exe 不给 PDB**：能跑、能看导出符号，但没有行号和局部变量（`symbols --symchk` 可确认）。
-
-### 32 位（x86）目标
-
-自带 cdb 是 x64，但可以直接调 32 位进程（走 WOW64）。`report` / `step` / `probe` / `crash` / `attach` / `hang` / `dump` / `replay --dump` 都实测通过，源行、局部变量、崩溃码齐全。
-
-- 工具会自动 `sxd 4000001f`，跳过 `WOW64 breakpoint` 造成的假停（不然第一次 `g` 会停在 `wow64cpu`，看起来像断点没命中）。
-- **`--ba` 数据断点**：x64 cdb 调 x86 时，硬件数据断点会停在 `wow64cpu`，拿不到"谁写的"那条栈（WOW64 的已知行为）。工具检测到「x86 目标 + `--ba`」会**自动改用技能自带的 32 位 cdb**（`cdb-x86\cdb.exe`，10.0.17763.132，56 MB），实测准确停在写点的源码行：
-
-```
-x86 目标 + 数据断点：已自动改用 32 位调试器 ...\cdb-x86\cdb.exe
-Breakpoint 1 hit
-00 ... probe32!bump+0x10  probe.cpp @ 37
-```
-
-  没有 `cdb-x86` 时会退回提示，让你用 `--cdb` 指定 Windows SDK 的 x86 调试器。显式传了 `--cdb` 就不自动换。
+- **dump 的架构标签**：谁抓的 dump 就带谁的架构标签；`report --dump` 按标签自动选调试器。x64 cdb 抓的 32 位 dump 标成 AMD64，所以仍需 `--cdb cdb-x64` 回放（工具会自动选）。
 
 ## 命令怎么发
 
@@ -151,7 +181,7 @@ python scripts\cdbg.py session app.exe --interrupt-on-timeout --timeout 5
 
 ### 源码行断点必须先加载符号
 
-`` bp `file.cpp:12` `` 只能对**符号已经加载**的模块解析。本 skill 自带的 cdb（10.0.29661）在符号未加载时把断点记成 deferred，然后**再也不重试**：`g` 会把程序跑完，断点一次都不命中。唯一的线索是启动横幅里那行 `could not be resolved, adding deferred bp`——看着像跑成功了，其实什么都没验证。`run`/`report`/`step` 现在会检测这行并提醒你加 `--reload`。
+`` bp `file.cpp:12` `` 只能对**符号已经加载**的模块解析。自带的 x64 cdb（10.0.29661）在符号未加载时把断点记成 deferred，然后**再也不重试**：`g` 会把程序跑完，断点一次都不命中。自带 x86 cdb（10.0.17763）是 2018 年的引擎，会自己重解 deferred——同一个写法在 32 位目标上可能"碰巧正常"，更容易误判。唯一的线索是启动横幅里那行 `could not be resolved, adding deferred bp`；`run`/`report`/`step` 都会检测这行并提醒你加 `--reload`。
 
 在同一个 `-c` 里先强制加载，再下断点：
 
@@ -572,7 +602,7 @@ python scripts\cdbg.py step app.exe --bp app!Editor::onPaint --steps 10 --watch 
 
 ## 边界测试与已知边界
 
-自带回归套件，覆盖终端/GUI/崩溃/卡死/符号/路径/报告/工具自身错误路径，共 81 项：
+自带回归套件，覆盖终端/GUI/崩溃/卡死/符号/路径/报告/架构选择/工具自身错误路径，共 88 项：
 
 ```bat
 python tests\run_tests.py             :: 全跑
@@ -594,7 +624,7 @@ python tests\run_tests.py --filter crash
 | 条件断点写错形状 | cdb 不报错、静默变成普通断点；用 `.if (poi(x)>=N) {} .else {gc}`，符号要 `poi()` 取值 |
 | 输出含多字节字符 | 按 UTF-8 增量解码，跨 4 KB 块的中文/emoji 不会变 `�` |
 | 路径含中文或空格 | 可用，`dump` 的落盘路径同样可用 |
-| 32 位目标 | x64 cdb 可直接调，断点/栈正常 |
+| 32 位目标 | 默认自动用 `cdb-x86`（数据断点、dump 架构标签都正确）；显式 `--cdb cdb-x64` 才进 WOW64 模式 |
 | `--timeout` 到点 | kill 目标并返回 130，不留残留进程 |
 | 会话里 `g` 卡死 | `--interrupt-on-timeout` 会 `DebugBreakProcess` 打开目标，回到提示符 |
 | 目标读 stdin | 会和调试器抢命令流（cdb 固有限制）：提示改用 `run`/`probe`，不会静默挂死 |
@@ -606,13 +636,13 @@ python tests\run_tests.py --filter crash
 
 - 一次一个进程。批量模式（`run`）每次都会重启目标；要边跑边加探针用 `session`，要一次取多组值用 `probe`。小应用启动约 0.2–0.3 s；对时序敏感的多线程问题请用 WinDbg GUI。
 - MinGW / clang 的 DWARF 二进制 cdb 调不了，用 gdb / lldb。
-- 老版本 cdb 显示 STL 容器很差。自带的这份 cdb 已经包含 STL natvis（`cdb-x64\Visualizers\*.natvis`，启动时自动加载）；要加自己的就 `.nvload <file>`。
+- 老版本 cdb 显示 STL 容器很差。自带的两份都含 STL natvis（`cdb-x64\Visualizers` 15 个，`cdb-x86\Visualizers` 11 个，启动时自动加载）；要加自己的就 `.nvload <file>`。
 - UTF-8 源码里的中文注释在 `ls` 里可能显示成 `?`；以 `kn` 给的行号为准，直接用编辑器读文件。
 - 源码行断点的行为依赖符号状态（见上）。Kits 的 2018 版会自己重解 deferred 行断点，新版不会；一次排查固定用一个 cdb，两次结果才可比。
 - `cdb` 以目标的退出码退出，所以 `q` 中途杀掉程序可能返回非 0，即使调试本身没出问题。
 - 需要系统符号的扩展命令（`!cs`、`!analyze`、`!heap`）在离线环境会挂起或直接 abort，见「扩展命令与系统符号」。
 - `attach` 到受保护进程需要管理员权限 / `SeDebugPrivilege`，否则报拒绝访问。
-- 32 位 WOW64 进程的 `!wow64exts` 本文没有验证，不写进命令表——真遇到先 `lm` 确认架构再查 WinDbg 文档。
+- `!wow64exts` 没验证：默认按架构选调试器，正常不会进 WOW64；只有显式 `--cdb cdb-x64` 调 32 位目标时才需要，真遇到先 `lm` 确认架构再查 WinDbg 文档。
 - 堆损坏（PageHeap）要用 `gflags`（需管理员）加系统符号，本 skill 不含；`procdump` 属外部工具也没打包——上面三种抓 dump 的方式够覆盖。
 
 ## 工具 `scripts/cdbg.py`
@@ -647,7 +677,7 @@ python scripts\cdbg.py cdb -z C:\temp\crash.dmp -c "kn 20; q"
 ```
 
 - `--on-hit` 里的命令串由脚本负责加引号：**不用写 `\"`**，这正是它取代手拼命令行的原因。
-- 默认 cdb：skill 根目录的 `cdb-x64\cdb.exe` → Windows Kits → PATH；`--cdb` 或 `CDBG_CDB` 覆盖。
+- 默认 cdb：按目标架构选 `cdb-x64\cdb.exe` 或 `cdb-x86\cdb.exe`，其次 Windows Kits / PATH；`--cdb` 或 `CDBG_CDB` 覆盖。
 - 默认符号路径只有 exe 所在目录（不访问网络，离线不卡）；`--sym` 追加，`--sym-server URL` 显式开符号服务器。
 - `report` 还能带现场：`--source N` 附当前行前后 N 行源码；`--cmd "dd …"` 收集前后跑任意命令并把输出写进报告；`--bp-pass N` 跳过前 N 次命中。
 - DLL 的源码行断点要先 `--reload demo.dll`（详见「进 DLL 里调试」）。

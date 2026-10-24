@@ -68,6 +68,8 @@ def run_job(job, cdb=None):
         sym=job.get("sym") or [os.path.dirname(exe)],
         debug_heap=bool(job.get("debug_heap", False)),
     )
+    opts.cdb = core.cdb_for_bits(core.target_bits(exe=exe), opts.cdb)
+    wow64 = (core.target_bits(exe=exe) == 32 and core.cdb_bits(opts.cdb) == 64)
     argv = core.launch_argv(opts, exe, app_args=job.get("args"))
     timeout = float(job.get("timeout_s", 60))
     session = core.Session(argv, workdir=os.path.dirname(exe),
@@ -75,10 +77,11 @@ def run_job(job, cdb=None):
     result = {"exe": exe, "stops": []}
     try:
         session.sync()
-        try:
-            session.send("sxd 4000001f")   # x86 目标在 x64 cdb 下的首次断点
-        except Exception:
-            pass
+        if wow64:
+            try:
+                session.send("sxd 4000001f")   # WOW64 模式下的首次断点
+            except Exception:
+                pass
         for stop in job.get("stops", []):
             entry = {"bp": stop.get("bp"), "hits": [], "error": None}
             result["stops"].append(entry)

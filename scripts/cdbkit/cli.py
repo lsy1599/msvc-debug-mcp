@@ -69,56 +69,38 @@ def _opts(a):
 WOW64_NOISE = "sxd 4000001f"   # x86 目标在 x64 cdb 下的首次断点，静默掉
 
 
-def _is_x86_pe(path):
-    """32 位 PE？用来提示 x86 数据断点的限制。"""
-    try:
-        with open(path, "rb") as fh:
-            if fh.read(2) != b"MZ":
-                return False
-            fh.seek(0x3C)
-            off = int.from_bytes(fh.read(4), "little")
-            fh.seek(off)
-            if fh.read(4) != b"PE\0\0":
-                return False
-            return int.from_bytes(fh.read(2), "little") == 0x14C
-    except OSError:
-        return False
+WOW64_HINT = ("x64 cdb 调试 32 位目标是 WOW64 模式：--ba 会停在 wow64cpu，"
+              "抓出来的 dump 会被标成 AMD64；需要这些能力就改用 cdb-x86")
 
 
-def _find_x86_cdb():
-    """技能自带的 cdb-x86，其次 Windows Kits 里的 32 位调试器。"""
-    root = os.path.dirname(os.path.dirname(os.path.dirname(
-        os.path.abspath(__file__))))          # skill 根目录
-    cands = [os.path.join(root, "cdb-x86", "cdb.exe")]
-    for base in (os.environ.get("ProgramFiles(x86)"),
-                 os.environ.get("ProgramFiles")):
-        if base:
-            cands.append(os.path.join(base, "Windows Kits", "10",
-                                      "Debuggers", "x86", "cdb.exe"))
-    for path in cands:
-        if os.path.isfile(path):
-            return path
-    return None
+def _resolve_cdb(a, opts, exe=None, pid=None, dump=None):
+    """按目标架构挑调试器；返回 (bits, ok)。
+
+    - 显式 --cdb 优先；32 位调试器碰 64 位目标直接报错
+    - 默认 x86 目标用 cdb-x86，其余用自带 cdb-x64
+    """
+    bits = core.target_bits(exe=exe, pid=pid, dump=dump)
+    explicit = getattr(a, "cdb", None)
+    if explicit:
+        if bits == 64 and core.cdb_bits(explicit) == 32:
+            _err("32 位调试器不能调 64 位目标：%s\n"
+                 "去掉 --cdb（工具会按目标自动选），或换成 cdb-x64" % explicit)
+            return bits, False
+        opts.cdb = explicit
+        return bits, True
+    if bits == 32:
+        alt = core.find_x86_cdb()
+        if alt:
+            opts.cdb = alt
+        else:
+            _err("提示：找不到 32 位 cdb，退回 x64 cdb 的 WOW64 模式")
+    return bits, True
 
 
-def _x86_ba_hint(a, opts):
-    """32 位目标的数据断点要 32 位 cdb，能换就换，换不了再提示。"""
-    if not (getattr(a, "ba", None) or []):
-        return
-    exe = getattr(a, "exe", None)
-    if not exe or not _is_x86_pe(exe):
-        return
-    if "x86" in os.path.basename(os.path.dirname(opts.cdb)).lower():
-        return
-    if getattr(a, "cdb", None):
-        return                                # 用户显式指定了，不换
-    alt = _find_x86_cdb()
-    if alt:
-        opts.cdb = alt
-        _err("x86 目标 + 数据断点：已自动改用 32 位调试器 %s" % alt)
-        return
-    _err("提示：x86 目标的 --ba 在 x64 cdb 下会停在 wow64cpu；"
-         "装一个 32 位 cdb 后用 --cdb 指定（Windows SDK 的 Debugging Tools 自带）")
+def _wow64(opts, bits):
+    """是不是在用 WOW64 模式（x64 调试器 + 32 位目标）。"""
+    return bits == 32 and core.cdb_bits(opts.cdb) == 64
+
 
 def _check_exe(path, label="可执行文件"):
     """路径不存在就直接报错，别让 Popen 用不存在的 cwd 抛栈。"""
@@ -186,8 +168,13 @@ def cmd_run(a):
         _err("--script 与 --bp/--cmd/--on-hit 不能同时用（脚本会覆盖命令列表）")
         return 2
     opts = _with_exe_sym(_opts(a), getattr(a, "exe", None))
-    _x86_ba_hint(a, opts)
-    cmds = [WOW64_NOISE] + _sxe_prefix(a) + _commands_from(a)
+    bits, ok = _resolve_cdb(a, opts, exe=a.exe)
+    if not ok:
+        return 2
+    wow = _wow64(opts, bits)
+    if wow and (getattr(a, "ba", None) or []):
+        _err(WOW64_HINT)
+    cmds = ([WOW64_NOISE] if wow else []) + _sxe_prefix(a) + _commands_from(a)
     ba_specs = getattr(a, "ba", None) or []
     if ba_specs:
         # 初始断点处没有线程上下文，ba 会报“hardware breakpoints cannot be set”；
@@ -212,7 +199,11 @@ def cmd_crash(a):
     if not _check_exe(a.exe):
         return 2
     opts = _with_exe_sym(_opts(a), getattr(a, "exe", None))
-    cmds = [WOW64_NOISE] + _reload_cmds(a, a.exe)
+    bits, ok = _resolve_cdb(a, opts, exe=a.exe)
+    if not ok:
+        return 2
+    wow = _wow64(opts, bits)
+    cmds = ([WOW64_NOISE] if wow else []) + _reload_cmds(a, a.exe)
     cmds += _sxe_prefix(a)
     if a.first_chance and not (a.sxe or []):
         cmds.append("sxe av")
@@ -248,6 +239,9 @@ def cmd_session(a):
     if not _check_exe(a.exe):
         return 2
     opts = _with_exe_sym(_opts(a), getattr(a, "exe", None))
+    bits, ok = _resolve_cdb(a, opts, exe=a.exe)
+    if not ok:
+        return 2
     argv = core.launch_argv(opts, a.exe, app_args=a.app, script=a.script)
     session = core.Session(argv, os.path.dirname(os.path.abspath(a.exe)),
                            opts.env(), timeout=a.timeout,
@@ -258,10 +252,11 @@ def cmd_session(a):
         session.close("q")
         _err(str(exc))
         return 2
-    try:
-        session.send(WOW64_NOISE)
-    except Exception:
-        pass
+    if _wow64(opts, bits):
+        try:
+            session.send(WOW64_NOISE)
+        except Exception:
+            pass
     sys.stdout.write(banner + "\n")
     sys.stdout.flush()
     record = open(a.record, "w", encoding="utf-8") if a.record else None
@@ -329,16 +324,20 @@ def cmd_probe(a):
 
 
 def cmd_attach(a):
+    if not a.pid and not getattr(a, "name", None):
+        _err("要么给 pid，要么给 --name")
+        return 2
     opts = _with_exe_sym(_opts(a), getattr(a, "exe", None))
+    bits, ok = _resolve_cdb(a, opts, pid=a.pid)
+    if not ok:
+        return 2
     cmds = _sxe_prefix(a) + list(a.cmd or [])
     if not cmds:
         cmds = ["~", "~*k 8", "!runaway"]
     if not cmds[-1].startswith("q"):
         cmds.append("qd")
-    cmds = [WOW64_NOISE] + cmds
-    if not a.pid and not getattr(a, "name", None):
-        _err("要么给 pid，要么给 --name")
-        return 2
+    if _wow64(opts, bits):
+        cmds = [WOW64_NOISE] + cmds
     argv = core.attach_argv(opts, a.pid, cmds, noninvasive=a.noninvasive,
                             name=getattr(a, "name", None))
     code, out, timed = core.run(argv, None, a.timeout, opts.env())
@@ -348,6 +347,12 @@ def cmd_attach(a):
 
 def cmd_dump(a):
     opts = _with_exe_sym(_opts(a), getattr(a, "exe", None))
+    bits, ok = _resolve_cdb(a, opts, exe=None if a.pid else a.exe, pid=a.pid)
+    if not ok:
+        return 2
+    if _wow64(opts, bits):
+        _err("注意：x64 cdb 抓的 32 位 dump 会被标成 AMD64；"
+             "要正确的架构标签就用 cdb-x86（默认会选）")
     kind = "/ma" if a.kind == "full" else "/m"
     out_path = os.path.abspath(a.out)
     dump_cmd = ".dump %s %s" % (kind, out_path)
@@ -376,7 +381,10 @@ def cmd_dump(a):
 
 
 def cmd_replay(a):
-    opts = _with_exe_sym(_opts(a), getattr(a, "exe", None))
+    opts = _with_exe_sym(_opts(a), getattr(a, "dump", None))
+    bits, ok = _resolve_cdb(a, opts, dump=a.dump)
+    if not ok:
+        return 2
     if getattr(a, "json", False):
         cmds = [".ecxr", ".exr -1", "kn 0n100", "dv /t /v", "q"]
         argv = core.replay_argv(opts, a.dump, cmds)
@@ -414,6 +422,9 @@ def _parse_runaway(text):
 
 def cmd_hang(a):
     opts = _with_exe_sym(_opts(a), getattr(a, "exe", None))
+    bits, ok = _resolve_cdb(a, opts, pid=a.pid)
+    if not ok:
+        return 2
     cmds = ["~", "~*k 8", "!runaway", "qd"]
     argv = core.attach_argv(opts, a.pid, cmds)
     code, out, timed = core.run(argv, None, a.timeout, opts.env())
@@ -458,9 +469,12 @@ def _limits(a):
 def cmd_report(a):
     if a.exe and not a.dump and not _check_exe(a.exe):
         return 2
-    opts = _with_exe_sym(_opts(a), getattr(a, "exe", None))
-    if a.exe and not a.dump:
-        _x86_ba_hint(a, opts)
+    opts = _with_exe_sym(_opts(a), a.dump if a.dump else a.exe)
+    bits, ok = _resolve_cdb(a, opts, exe=None if a.dump else a.exe, dump=a.dump)
+    if not ok:
+        return 2
+    if a.exe and not a.dump and _wow64(opts, bits) and (getattr(a, "ba", None) or []):
+        _err(WOW64_HINT)
     workdir = None
     if a.dump:
         argv = opts.base_argv() + ["-z", os.path.abspath(a.dump)]
@@ -481,10 +495,11 @@ def cmd_report(a):
             _err(str(exc))
             return 2
         if mode == "exe":
-            try:
-                session.send(WOW64_NOISE)
-            except Exception:
-                pass
+            if _wow64(opts, bits):
+                try:
+                    session.send(WOW64_NOISE)
+                except Exception:
+                    pass
             for cmd in _reload_cmds(a, a.exe):
                 session.send(cmd)
             for ev in (a.sxe or []):
@@ -538,6 +553,7 @@ def cmd_report(a):
 
     doc["mode"] = mode
     doc["target"] = os.path.abspath(a.dump or a.exe)
+    doc["debugger"] = opts.cdb
 
     fmt = getattr(a, "format", "auto") or "auto"
     if fmt == "auto":
@@ -568,6 +584,9 @@ def cmd_step(a):
     if not _check_exe(a.exe):
         return 2
     opts = _with_exe_sym(_opts(a), getattr(a, "exe", None))
+    bits, ok = _resolve_cdb(a, opts, exe=a.exe)
+    if not ok:
+        return 2
     workdir = os.path.dirname(os.path.abspath(a.exe))
     argv = core.launch_argv(opts, a.exe, app_args=a.app)
     session = core.Session(argv, workdir, opts.env(), timeout=a.timeout)
@@ -577,10 +596,11 @@ def cmd_step(a):
         except Exception as exc:
             _err(str(exc))
             return 2
-        try:
-            session.send(WOW64_NOISE)
-        except Exception:
-            pass
+        if _wow64(opts, bits):
+            try:
+                session.send(WOW64_NOISE)
+            except Exception:
+                pass
         for cmd in _reload_cmds(a, a.exe):
             session.send(cmd)
         # 源码级单步：cdb 默认汇编单步，l+t 才按源码行走
@@ -643,13 +663,19 @@ def cmd_symbols(a):
 
 
 def cmd_version(a):
-    cdb = a.cdb or core.find_cdb()
-    if not cdb or not os.path.isfile(cdb):
+    cands = [a.cdb] if getattr(a, "cdb", None) else [core.find_cdb(),
+                                                     core.find_x86_cdb()]
+    seen = []
+    for cdb in cands:
+        if not cdb or cdb in seen or not os.path.isfile(cdb):
+            continue
+        seen.append(cdb)
+        code, out, _ = core.run([cdb, "-version"], None, 20, core.child_env())
+        sys.stdout.write("%s\n%s" % (cdb, out))
+    if not seen:
         _err("找不到 cdb")
         return 1
-    code, out, _ = core.run([cdb, "-version"], None, 20, core.child_env())
-    sys.stdout.write("%s\n%s" % (cdb, out))
-    return 0 if "version" in out.lower() else 1
+    return 0
 
 
 def _ns(**kw):

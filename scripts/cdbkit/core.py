@@ -38,6 +38,125 @@ def find_cdb():
     return shutil.which("cdb")
 
 
+MACHINE_X86 = 0x14C
+MACHINE_X64 = 0x8664
+MACHINE_ARM64 = 0xAA64
+
+
+def pe_machine(path):
+    """PE 头 Machine：0x14C=x86，0x8664=x64，0xAA64=ARM64；读不到返回 None。"""
+    try:
+        with open(path, "rb") as fh:
+            if fh.read(2) != b"MZ":
+                return None
+            fh.seek(0x3C)
+            off = int.from_bytes(fh.read(4), "little")
+            fh.seek(off)
+            if fh.read(4) != b"PE\0\0":
+                return None
+            return int.from_bytes(fh.read(2), "little")
+    except (OSError, ValueError):
+        return None
+
+
+def dump_machine(path):
+    """minidump 的 SystemInfo.ProcessorArchitecture：0=x86，9=x64，12=ARM64。"""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(32)
+            if len(head) < 32 or head[:4] != b"MDMP":
+                return None
+            count = int.from_bytes(head[8:12], "little")
+            rva = int.from_bytes(head[12:16], "little")
+            fh.seek(rva)
+            table = fh.read(12 * min(count, 64))
+            for i in range(min(count, 64)):
+                kind, _size, off = (
+                    int.from_bytes(table[12 * i:12 * i + 4], "little"),
+                    int.from_bytes(table[12 * i + 4:12 * i + 8], "little"),
+                    int.from_bytes(table[12 * i + 8:12 * i + 12], "little"))
+                if kind == 7:                 # SystemInfo
+                    fh.seek(off)
+                    return int.from_bytes(fh.read(2), "little")
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def process_image(pid):
+    """通过 pid 拿 exe 路径（QueryFullProcessImageNameW）。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD)]
+        handle = k32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return None
+        try:
+            buf = ctypes.create_unicode_buffer(32768)
+            size = wintypes.DWORD(len(buf))
+            if not k32.QueryFullProcessImageNameW(handle, 0, buf,
+                                                  ctypes.byref(size)):
+                return None
+            return buf.value
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:
+        return None
+
+
+def target_bits(exe=None, pid=None, dump=None):
+    """目标位数：32 / 64 / None（判断不了就不猜）。"""
+    if dump:
+        m = dump_machine(dump)
+        return 32 if m == 0 else (64 if m in (9, 12) else None)
+    path = exe or (process_image(pid) if pid else None)
+    if not path:
+        return None
+    m = pe_machine(path)
+    if m == MACHINE_X86:
+        return 32
+    if m in (MACHINE_X64, MACHINE_ARM64):
+        return 64
+    return None
+
+
+def cdb_bits(path):
+    """调试器自己是多少位。"""
+    m = pe_machine(path)
+    return 32 if m == MACHINE_X86 else (64 if m else None)
+
+
+def find_x86_cdb():
+    """技能自带的 cdb-x86，其次 Windows Kits 里的 32 位调试器。"""
+    root = os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))))          # skill 根目录
+    cands = [os.path.join(root, "cdb-x86", "cdb.exe")]
+    for base in (os.environ.get("ProgramFiles(x86)"),
+                 os.environ.get("ProgramFiles")):
+        if base:
+            cands.append(os.path.join(base, "Windows Kits", "10",
+                                      "Debuggers", "x86", "cdb.exe"))
+    for path in cands:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def cdb_for_bits(bits, default):
+    """按目标位数挑默认调试器；没有 32 位就退回给的默认值。"""
+    if bits == 32:
+        alt = find_x86_cdb()
+        if alt:
+            return alt
+    return default
+
+
 def child_env(debug_heap=False, sym=None, sym_server=None):
     """返回子进程环境。
 
@@ -56,8 +175,8 @@ def child_env(debug_heap=False, sym=None, sym_server=None):
     if sym_server:
         cache = os.path.join(env.get("TEMP", "."), "cdbg_symbols")
         paths.insert(0, "srv*%s*%s" % (cache, sym_server))
-    if paths:
-        env["_NT_SYMBOL_PATH"] = ";".join(paths)
+    # 一定要显式给值：留空会退回 cdb 自己的默认符号路径（可能含 srv*）
+    env["_NT_SYMBOL_PATH"] = ";".join(paths) if paths else "."
     return env
 
 

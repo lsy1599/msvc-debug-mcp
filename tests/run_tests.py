@@ -424,6 +424,8 @@ def t_x86():
     frame = (doc.get("stack") or [{}])[0]
     check(frame.get("line"), "x86 没解析出源码行（WOW64 断点没跳过？）")
     check(doc.get("locals"), "x86 没取到局部变量")
+    check("cdb-x86" in doc.get("debugger", "").replace("/", "\\"),
+          "x86 目标没默认选 cdb-x86：%s" % doc.get("debugger"))
 
 
 def t_doc_commands():
@@ -1079,16 +1081,86 @@ def t_cdb_flag():
 
 def t_x86_data_bp():
     exe = build_probe("x86")
-    x86cdb = SKILL / "cdb-x86" / "cdb.exe"
     rc, out, err = run_cdbg(["run", str(exe), "--app", "write-g",
                              "--ba", "w4 probe32!g_sink",
                              "--cmd", "kn 2"], timeout=120)
-    if x86cdb.exists():
-        check("自动改用" in err, "没自动切到 32 位 cdb：%s" % err[-200:])
-        check("probe32!bump" in out,
-              "数据断点没停在写点：%s" % out[-300:])
-    else:
-        check("x86 目标" in err, "没提示 x86 数据断点的限制：%s" % err[-200:])
+    check("probe32!bump" in out, "数据断点没停在写点：%s" % out[-300:])
+    check("自动改用" not in err,
+          "x86 目标本来就该用 cdb-x86，不该再有切换提示：%s" % err[-200:])
+
+
+def mdmp_arch(path):
+    """读 minidump 的 SystemInfo.ProcessorArchitecture；0=x86，9=x64。"""
+    data = Path(path).read_bytes()
+    count = int.from_bytes(data[8:12], "little")
+    rva = int.from_bytes(data[12:16], "little")
+    for i in range(min(count, 64)):
+        kind = int.from_bytes(data[rva + 12 * i:rva + 12 * i + 4], "little")
+        off = int.from_bytes(data[rva + 12 * i + 8:rva + 12 * i + 12], "little")
+        if kind == 7:
+            return int.from_bytes(data[off:off + 2], "little")
+    return None
+
+
+def _make_dump(exe, path, cdb=None):
+    path.unlink(missing_ok=True)
+    proc = subprocess.Popen([str(exe), "sleep", "30"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(0.8)
+        args = ["dump", "--pid", str(proc.pid), "--out", str(path)]
+        if cdb:
+            args = ["--cdb", str(cdb)] + args
+        rc, out, err = run_cdbg(args, timeout=90)
+        check(path.exists(), "dump 没生成：%s" % err[-300:])
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+    return path
+
+
+def t_arch_mismatch():
+    need_probe()
+    x86cdb = SKILL / "cdb-x86" / "cdb.exe"
+    if not x86cdb.exists():
+        raise Skip("没有 cdb-x86")
+    rc, out, err = run_cdbg(["--cdb", str(x86cdb), "run", str(PROBE),
+                             "--app", "exit", "--cmd", "g"], timeout=60)
+    check(rc == 2, "rc=%s" % rc)
+    check("32 位调试器不能调 64 位目标" in err, err[-300:])
+    check("Traceback" not in err, err[-300:])
+
+
+def t_dump_arch():
+    exe = build_probe("x86")
+    native = _make_dump(exe, BUILD / "x86_native.dmp")
+    check(mdmp_arch(native) == 0, "原生 x86 cdb 的 dump 架构是 %s" % mdmp_arch(native))
+    forced = _make_dump(exe, BUILD / "x86_forced.dmp", cdb=SKILL / "cdb-x64" / "cdb.exe")
+    check(mdmp_arch(forced) == 9,
+          "x64 cdb 抓的 32 位 dump 应该标成 9，实际 %s" % mdmp_arch(forced))
+
+
+def t_dump_auto_debugger():
+    exe = build_probe("x86")
+    dmp = _make_dump(exe, BUILD / "x86_auto.dmp")
+    start = time.time()
+    rc, out, err = run_cdbg(["report", "--dump", str(dmp), "--format", "json"],
+                            timeout=120)
+    elapsed = time.time() - start
+    doc = json.loads(out)
+    check("cdb-x86" in doc.get("debugger", "").replace("/", "\\"),
+          "x86 dump 没选 cdb-x86：%s" % doc.get("debugger"))
+    check((doc.get("frame_total") or 0) >= 1, "dump 里没解析出栈")
+    check(elapsed < 10, "report --dump 用了 %.1fs（符号路径又去联网了？）" % elapsed)
+
+
+def t_report_debugger():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["report", str(exe), "--app", "exit",
+                             "--format", "json"], timeout=90)
+    doc = json.loads(out)
+    check("cdb-x64" in doc.get("debugger", "").replace("/", "\\"),
+          "64 位目标没选 cdb-x64：%s" % doc.get("debugger"))
 
 
 TESTS = [
@@ -1126,6 +1198,8 @@ TESTS = [
     ("K", t_extra_cmd), ("K", t_symserver_env),
     ("L", t_long_path_graceful), ("L", t_special_path), ("L", t_break_on_start),
     ("M", t_toolset_matrix), ("M", t_cdb_flag), ("M", t_x86_data_bp),
+    ("N", t_arch_mismatch), ("N", t_dump_arch), ("N", t_dump_auto_debugger),
+    ("N", t_report_debugger),
 ]
 
 

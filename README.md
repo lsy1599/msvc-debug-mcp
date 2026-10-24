@@ -11,7 +11,7 @@
 | `SKILL.md` | 全部用法与坑（给人和 AI 看的同一份） |
 | `scripts/cdbg.py` | 命令行入口 |
 | `scripts/cdbkit/` | `core`（会话/进程）、`cli`（子命令）、`probe`（JSON 任务）、`report`（报告与解析） |
-| `tests/` | 50 项边界测试，见 [tests/README.md](tests/README.md) |
+| `tests/` | 88 项边界测试，见 [tests/README.md](tests/README.md) |
 | `cdb-x64/` | 本地放的调试器，**不入库**（约 300 MB） |
 
 ## 依赖
