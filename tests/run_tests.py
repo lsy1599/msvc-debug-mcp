@@ -1,0 +1,676 @@
+#!/usr/bin/env python3
+"""边界测试：编译探针，跑完整矩阵，输出 PASS/FAIL/SKIP。
+
+用法：
+    python tests/run_tests.py            # 全跑
+    python tests/run_tests.py --filter crash
+    python tests/run_tests.py --no-build # 复用上次编译结果
+
+没有 MSVC 时依赖编译的项标 SKIP；依赖本仓库 exe 的项缺失时也 SKIP。
+"""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SKILL = HERE.parent
+CDBG = [sys.executable, str(SKILL / "scripts" / "cdbg.py")]
+BUILD = HERE / "build"
+PROBE = BUILD / "probe.exe"
+
+DESIGNER_BIN = Path(r"C:\workspace\cpp\Designer\build\bin\DEBUG")
+LABEL = DESIGNER_BIN / "LabelDesigner.exe"
+DOC_OPEN = DESIGNER_BIN / "DocumentOpenTest.exe"
+FRAMEWORK_SRC = Path(r"C:\workspace\cpp\Designer\Libs\Framework\document\DocumentManager.cpp")
+
+
+class Skip(Exception):
+    pass
+
+
+def run_cdbg(args, timeout=120, stdin_text=None):
+    proc = subprocess.run(CDBG + args, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace",
+                          timeout=timeout, input=stdin_text)
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def kill(name):
+    subprocess.run(["taskkill", "/F", "/IM", name], capture_output=True)
+
+
+def leftover(name):
+    out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq %s" % name],
+                         capture_output=True, text=True, errors="replace").stdout
+    return name.lower() in out.lower()
+
+
+# ---------------- 编译 ----------------
+
+def find_vs():
+    vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / \
+        "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+    if not vswhere.exists():
+        return None
+    proc = subprocess.run([str(vswhere), "-latest", "-products", "*",
+                           "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                           "-property", "installationPath"],
+                          capture_output=True, text=True)
+    path = proc.stdout.strip()
+    return Path(path) if path else None
+
+
+def build_probe(arch="x64"):
+    vs = find_vs()
+    if not vs:
+        raise Skip("没有 MSVC 工具链")
+    vcvars = vs / "VC" / "Auxiliary" / "Build" / \
+        ("vcvars64.bat" if arch == "x64" else "vcvars32.bat")
+    if not vcvars.exists():
+        raise Skip("没有 %s" % vcvars.name)
+    BUILD.mkdir(exist_ok=True)
+    out = BUILD / ("probe.exe" if arch == "x64" else "probe32.exe")
+    bat = BUILD / "build.bat"
+    bat.write_text(
+        "@echo off\r\n"
+        'call "%s" >nul 2>&1\r\n'
+        'cd /d "%s"\r\n'
+        'cl /nologo /utf-8 /Zi /Od /EHsc /W3 "%s" /Fe:"%s" /link /DEBUG\r\n'
+        % (vcvars, BUILD, HERE / "probe.cpp", out),
+        encoding="utf-8")
+    proc = subprocess.run(["cmd", "/c", str(bat)], capture_output=True,
+                          text=True, errors="replace", timeout=300)
+    if not out.exists():
+        tail = ((proc.stdout or "") + (proc.stderr or "")).strip()[-400:]
+        raise Skip("编译失败：%s" % tail)
+    return out
+
+
+def ensure_probe():
+    if PROBE.exists():
+        return PROBE
+    return build_probe()
+
+
+# ---------------- 断言小工具 ----------------
+
+def need_probe():
+    try:
+        return ensure_probe()
+    except Skip:
+        raise
+    except Exception as exc:
+        raise Skip(str(exc))
+
+
+def check(cond, detail=""):
+    if not cond:
+        raise AssertionError(detail or "断言失败")
+
+
+# ---------------- 测试项 ----------------
+
+def t_exit_clean():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["run", str(exe), "--app", "exit", "--cmd", "g"])
+    check("Traceback" not in err, err[-300:])
+    check(rc in (0, 1), "rc=%s" % rc)
+
+
+def t_bad_exe():
+    rc, out, err = run_cdbg(["run", r"C:\nope\missing.exe", "--cmd", "g"], timeout=60)
+    check("Traceback" not in err, err[-300:])
+    check(rc != 0, "坏路径应返回非 0，实际 %s" % rc)
+
+
+def t_session_bad_exe():
+    rc, out, err = run_cdbg(["session", r"C:\nope\missing.exe"], timeout=60, stdin_text="")
+    check("Traceback" not in err, err[-400:])
+    check(("cdb 在启动阶段" in err or "没进到命令提示符" in err
+           or "找不到可执行文件" in err), err[-300:])
+
+
+def t_crash_av():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["crash", str(exe), "--app", "crash-av"], timeout=120)
+    check("c0000005" in out.lower(), out[-400:])
+
+
+def t_crash_throw():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["crash", str(exe), "--app", "crash-throw"], timeout=120)
+    check("e06d7363" in out.lower(), out[-400:])
+
+
+def t_crash_abort():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["crash", str(exe), "--app", "crash-abort"], timeout=120)
+    check("c0000409" in out.lower(), out[-400:])
+
+
+def t_crash_stack():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["crash", str(exe), "--app", "crash-stack"], timeout=180)
+    check("c00000fd" in out.lower(), out[-400:])
+
+
+def t_crash_fpe():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["crash", str(exe), "--app", "crash-fpe"], timeout=120)
+    check("c0000094" in out.lower(), out[-400:])
+
+
+def t_timeout_loop():
+    exe = need_probe()
+    start = time.time()
+    rc, out, err = run_cdbg(["run", str(exe), "--app", "loop", "--cmd", "g",
+                             "--timeout", "3"], timeout=60)
+    elapsed = time.time() - start
+    check(elapsed < 20, "超时没生效，耗时 %.1fs" % elapsed)
+    check(rc == 130, "超时应返回 130，实际 %s" % rc)
+    time.sleep(0.5)
+    check(not leftover("probe.exe"), "还有 probe.exe 残留")
+
+
+def t_deadlock_hang():
+    exe = need_probe()
+    proc = subprocess.Popen([str(exe), "deadlock"], stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(1.5)
+        rc, out, err = run_cdbg(["hang", str(proc.pid), "--json"], timeout=90)
+        doc = json.loads(out)
+        check(doc["threads"] and len(doc["threads"]) >= 3,
+              "线程数 %d" % len(doc["threads"]))
+        with_frames = [t for t in doc["threads"] if t["frames"]]
+        check(len(with_frames) >= 2, "有栈的线程 %d" % len(with_frames))
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+def t_threads_run():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["run", str(exe), "--app", "threads", "--cmd", "g"], timeout=120)
+    check("Traceback" not in err, err[-300:])
+
+
+def t_deep_report():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["report", str(exe), "--app", "deep", "--app", "300",
+                             "--bp", "probe!anchor", "--format", "json"], timeout=180)
+    doc = json.loads(out)
+    check(doc.get("frame_total", 0) >= 250, "栈只走到 %s 帧" % doc.get("frame_total"))
+
+
+def t_big_report():
+    exe = need_probe()
+    start = time.time()
+    rc, out, err = run_cdbg(["report", str(exe), "--app", "big", "--app", "50000",
+                             "--bp", "probe!anchor", "--watch", "g_big",
+                             "--format", "json"], timeout=240)
+    elapsed = time.time() - start
+    doc = json.loads(out)
+    watch = (doc.get("watches") or [{}])[0]
+    check(watch.get("expand"), "5 万元素没展开")
+    lines = watch["expand"].splitlines()
+    check(len(lines) <= 40, "展开行数 %d 未截断" % len(lines))
+    check(elapsed < 120, "耗时 %.1fs" % elapsed)
+
+
+def t_unicode_watch():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["report", str(exe), "--app", "unicode",
+                             "--bp", "probe!anchor", "--watch", "g_text",
+                             "--format", "json"], timeout=120)
+    doc = json.loads(out)
+    watch = (doc.get("watches") or [{}])[0]
+    check(not watch.get("error"), "含 error 字样的值被误判：%s" % watch.get("error"))
+    check("404" in watch.get("value", ""), "值没取到：%s" % watch.get("value"))
+
+
+def t_prompt_spoof():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["session", str(exe), "--app", "prompt"],
+                            timeout=60,
+                            stdin_text="bp probe!anchor\ng\n? 1+1\nquit\n")
+    check("2 =" in out, out[-500:])
+
+
+def t_spam():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["run", str(exe), "--app", "spam", "--cmd", "g",
+                             "--timeout", "120"], timeout=180)
+    check("Traceback" not in err, err[-300:])
+
+
+def t_app_args():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["run", str(exe), "--app", "args", "--cmd", "g",
+                             "--", "-x", "a b"], timeout=120)
+    check("argv[2]=-x" in out, out[-400:])
+    check("argv[3]=a b" in out, out[-400:])
+
+
+def t_gui_run():
+    if not LABEL.exists():
+        raise Skip("没有 LabelDesigner.exe")
+    rc, out, err = run_cdbg(["run", str(LABEL), "--bp",
+                             "`C:\\workspace\\cpp\\Designer\\LabelDesigner\\main.cpp:39`",
+                             "--cmd", "g", "--timeout", "90"], timeout=180)
+    check("Breakpoint 0 hit" in out, out[-400:])
+
+
+def t_gui_attach_hang():
+    if not LABEL.exists():
+        raise Skip("没有 LabelDesigner.exe")
+    proc = subprocess.Popen([str(LABEL)], cwd=str(DESIGNER_BIN))
+    try:
+        time.sleep(4)
+        rc, out, err = run_cdbg(["attach", str(proc.pid)], timeout=90)
+        check("Id:" in out, out[-400:])
+        check(proc.poll() is None, "attach 后目标被杀了")
+        rc, out, err = run_cdbg(["hang", str(proc.pid), "--json"], timeout=90)
+        doc = json.loads(out)
+        check(len(doc["threads"]) >= 3, "线程数 %d" % len(doc["threads"]))
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+def t_dll_line_bp():
+    if not DOC_OPEN.exists() or not FRAMEWORK_SRC.exists():
+        raise Skip("没有 DocumentOpenTest/Framework 源码")
+    bp = "`%s:100`" % FRAMEWORK_SRC
+    rc, out, err = run_cdbg(["run", str(DOC_OPEN), "--reload", "Framework.dll",
+                             "--bp", bp, "--cmd", "g", "--timeout", "90"], timeout=180)
+    check("Breakpoint 0 hit" in out and "DocumentManager.cpp" in out, out[-500:])
+
+
+def t_no_pdb():
+    exe = need_probe()
+    target = BUILD / "nopdb"
+    target.mkdir(exist_ok=True)
+    shutil.copy2(exe, target / "probe.exe")
+    rc, out, err = run_cdbg(["symbols", str(target / "probe.exe")], timeout=120)
+    check("Traceback" not in err, err[-300:])
+    check(("no symbols" in out.lower()) or ("deferred" in out.lower()), out[-300:])
+
+
+def t_unicode_path():
+    exe = need_probe()
+    target = BUILD / "测试 目录 x"
+    target.mkdir(exist_ok=True)
+    for suffix in (".exe", ".pdb"):
+        src = exe.with_suffix(suffix)
+        if src.exists():
+            shutil.copy2(src, target / src.name)
+    rc, out, err = run_cdbg(["run", str(target / "probe.exe"), "--app", "exit",
+                             "--cmd", "g"], timeout=120)
+    check("Traceback" not in err, err[-300:])
+
+
+def t_bad_out_dir():
+    exe = need_probe()
+    bad = BUILD / "no" / "such" / "dir" / "x.md"
+    rc, out, err = run_cdbg(["report", str(exe), "--app", "exit", "--out", str(bad)],
+                            timeout=120)
+    check(rc != 0, "写失败应返回非 0")
+    check("Traceback" not in err, err[-300:])
+
+
+def t_replay_missing():
+    rc, out, err = run_cdbg(["replay", str(BUILD / "nope.dmp")], timeout=120)
+    check(rc != 0, "rc=%s" % rc)
+    check("Traceback" not in err or "json" in err, err[-300:])
+
+
+def t_formats():
+    exe = need_probe()
+    rc, text, err = run_cdbg(["report", str(exe), "--app", "unicode",
+                              "--bp", "probe!anchor", "--watch", "g_text",
+                              "--format", "text"], timeout=120)
+    check("| 表达式 |" not in text, "text 模式不该有管道表格")
+    rc, md, err = run_cdbg(["report", str(exe), "--app", "unicode",
+                            "--bp", "probe!anchor", "--watch", "g_text"], timeout=120)
+    check("| 表达式 |" in md, "md 模式没有表格")
+    rc, js, err = run_cdbg(["report", str(exe), "--app", "unicode",
+                            "--bp", "probe!anchor", "--format", "json"], timeout=120)
+    json.loads(js)
+
+
+def t_report_no_hit():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["report", str(exe), "--app", "exit",
+                             "--bp", "probe!anchor", "--format", "json"], timeout=120)
+    check("Traceback" not in err, err[-400:])
+    doc = json.loads(out)
+    check(doc.get("frame_total", 0) == 0 or "stack" in doc, "报告结构不对")
+
+
+def t_step_to_end():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["step", str(exe), "--app", "exit",
+                             "--bp", "probe!anchor", "--steps", "3"], timeout=120)
+    check("Traceback" not in err, err[-400:])
+
+
+def t_watch_error():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["report", str(exe), "--app", "unicode",
+                             "--bp", "probe!anchor", "--watch", "no_such_var",
+                             "--watch", "g_text", "--format", "json"], timeout=120)
+    doc = json.loads(out)
+    watches = doc["watches"]
+    check(watches[0].get("error"), "坏表达式没标错")
+    check(not watches[1].get("error"), "好表达式被带崩了")
+
+
+def t_help_and_unknown():
+    rc, out, err = run_cdbg(["--help"], timeout=30)
+    check(rc == 0 and "usage" in (out + err).lower(), "help 异常")
+    rc, out, err = run_cdbg([], timeout=30)
+    check(rc == 2, "无参数应返回 2，实际 %s" % rc)
+
+
+def t_legacy():
+    exe = need_probe()
+    rc, out, err = run_cdbg([str(exe), "--", "? 1+1", "q"], timeout=90)
+    check("2 =" in out, out[-300:])
+
+
+def t_concurrent():
+    exe = need_probe()
+    p1 = subprocess.Popen(CDBG + ["run", str(exe), "--app", "exit", "--cmd", "g"],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p2 = subprocess.Popen(CDBG + ["run", str(exe), "--app", "sleep", "--app", "1",
+                                  "--cmd", "g"], stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE)
+    out1, err1 = p1.communicate(timeout=120)
+    out2, err2 = p2.communicate(timeout=120)
+    check(p1.returncode == 0 and p2.returncode == 0,
+          "rc=%s/%s" % (p1.returncode, p2.returncode))
+
+
+def t_selftest():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["selftest", "--exe", str(exe)], timeout=300)
+    passed = out.count("PASS")
+    failed = out.count("FAIL")
+    check(failed == 0, "有 FAIL：\n%s" % out)
+    check(passed >= 13, "只过了 %d 项" % passed)
+
+
+def t_cdb_raw():
+    rc, out, err = run_cdbg(["cdb", "-version"], timeout=60)
+    check("version" in out.lower(), out[-200:])
+
+
+def t_x86():
+    exe = build_probe("x86")
+    rc, out, err = run_cdbg(["run", str(exe), "--app", "exit", "--cmd", "g"], timeout=120)
+    check("Traceback" not in err, err[-300:])
+
+
+def t_doc_commands():
+    """SKILL.md 里写的命令和参数，必须真的存在（防止文档漂移）。"""
+    import re
+    text = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    known = {"run", "session", "probe", "crash", "report", "step", "attach",
+             "dump", "replay", "hang", "symbols", "version", "selftest", "cdb"}
+    helps = {}
+    problems = []
+    for line in text.splitlines():
+        subs = re.findall(r"cdbg\.py\s+([a-z][a-z0-9-]*)", line)
+        if not subs:
+            continue
+        for sub in subs:
+            if sub not in known:
+                problems.append("未知子命令 %s：%s" % (sub, line.strip()[:70]))
+        if len(subs) != 1:
+            continue          # 一行里堆了多条命令时，参数归属无法判断，只查名字
+        sub = subs[0]
+        if sub in known:
+            if sub not in helps:
+                _, out, err = run_cdbg([sub, "--help"], timeout=30)
+                helps[sub] = out + err
+            for flag in re.findall(r"(?<![\w-])(--[a-z][a-z-]*)", line):
+                name = "--app" if flag.startswith("--app=") else flag
+                if name not in helps[sub]:
+                    problems.append("%s 不认识 %s：%s" % (sub, name,
+                                                          line.strip()[:70]))
+    check(not problems, "\n".join(problems[:6]))
+
+
+def _job(obj):
+    BUILD.mkdir(exist_ok=True)
+    path = BUILD / "job.json"
+    path.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def t_probe_sym_string():
+    exe = need_probe()
+    job = _job({"exe": str(exe), "sym": str(exe.parent), "args": ["write-g"],
+                "stops": [{"bp": "probe!anchor", "exprs": ["1+1"]}]})
+    rc, out, err = run_cdbg(["probe", str(job)], timeout=120)
+    check("Traceback" not in err, err[-300:])
+    doc = json.loads(out)
+    check(doc["stops"][0]["error"] is None, str(doc["stops"][0]["error"]))
+    check(doc["stops"][0]["hits"], "没采到值")
+
+
+def t_probe_no_hit():
+    exe = need_probe()
+    job = _job({"exe": str(exe), "args": ["exit"],
+                "stops": [{"bp": "probe!anchor", "exprs": ["1"]}]})
+    rc, out, err = run_cdbg(["probe", str(job)], timeout=120)
+    check("Traceback" not in err, err[-300:])
+    doc = json.loads(out)
+    check(doc["stops"][0].get("note"), "目标退出时没给 note")
+
+
+def t_report_frame():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["report", str(exe), "--app", "deep", "--app", "300",
+                             "--bp", "probe!anchor", "--frame", "5",
+                             "--format", "json"], timeout=180)
+    doc = json.loads(out)
+    locals_ = {l["name"]: l["value"] for l in doc.get("locals") or []}
+    check(locals_.get("n", "").endswith("4"), "第 5 帧的 n 不是 4：%s" % locals_.get("n"))
+
+
+def t_report_thread():
+    if not DOC_OPEN.exists():
+        raise Skip("没有 DocumentOpenTest.exe")
+    rc, out, err = run_cdbg(["report", str(DOC_OPEN), "--bp",
+                             "`C:\\workspace\\cpp\\Designer\\Tests\\DocumentOpenTest.cpp:183`",
+                             "--thread", "3", "--format", "json"], timeout=180)
+    doc = json.loads(out)
+    stack = doc.get("stack") or []
+    check(stack, "选线程后栈为空")
+    check("testOpenFileShowsEntitiesInView" not in stack[0]["text"],
+          "还是主线程的栈：%s" % stack[0]["text"])
+
+
+def t_ba_run():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["run", str(exe), "--app", "write-g",
+                             "--ba", "w4 probe!g_sink", "--cmd", "kn 3"],
+                            timeout=120)
+    check("probe!bump" in out, out[-400:])
+
+
+def t_ba_report():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["report", str(exe), "--app", "write-g",
+                             "--ba", "w4 probe!g_sink", "--format", "json"],
+                            timeout=120)
+    doc = json.loads(out)
+    check(doc.get("stack") and "bump" in doc["stack"][0]["text"],
+          "数据断点没停在写点")
+
+
+def t_interrupt_timeout():
+    exe = need_probe()
+    start = time.time()
+    rc, out, err = run_cdbg(["session", str(exe), "--app", "loop",
+                             "--interrupt-on-timeout", "--timeout", "3"],
+                            timeout=60, stdin_text="g\nkn 2\nq\n")
+    elapsed = time.time() - start
+    check("Traceback" not in err, err[-300:])
+    check(elapsed < 20, "没被打断，耗时 %.1fs" % elapsed)
+    check("已中断" in out or "中断" in err, out[-300:])
+
+
+def t_stdin_session():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["session", str(exe), "--app", "stdin",
+                             "--timeout", "5"],
+                            timeout=40, stdin_text="g\nq\n")
+    check("Traceback" not in err, err[-300:])
+    check("超时" in err, "没有给出 stdin 冲突提示：%s" % err[-200:])
+
+
+def t_attach_name():
+    exe = need_probe()
+    proc = subprocess.Popen([str(exe), "sleep", "30"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(0.8)
+        rc, out, err = run_cdbg(["attach", "--name", "probe.exe"], timeout=90)
+        check("Id:" in out, out[-300:])
+        check(proc.poll() is None, "attach 把目标杀了")
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+def t_crash_json():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["crash", str(exe), "--app", "crash-av", "--json"],
+                            timeout=120)
+    doc = json.loads(out)
+    check(doc["exception"]["code"].lower() == "c0000005",
+          doc["exception"].get("code"))
+
+
+def t_hang_json_cpu():
+    exe = need_probe()
+    proc = subprocess.Popen([str(exe), "deadlock"], stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(1.2)
+        rc, out, err = run_cdbg(["hang", str(proc.pid), "--json"], timeout=90)
+        doc = json.loads(out)
+        check(doc.get("cpu"), "没有 CPU 时间")
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+def t_watch_injection():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["report", str(exe), "--app", "unicode",
+                             "--bp", "probe!anchor", "--watch", "g_text; q",
+                             "--format", "json"], timeout=120)
+    check("Traceback" not in err, err[-300:])
+    json.loads(out)
+
+
+def t_app_negative():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["run", str(exe), "--app", "args", "--app=-x",
+                             "--cmd", "g"], timeout=120)
+    check("argv[2]=-x" in out, out[-300:])
+
+
+def t_crash_dump_replay():
+    exe = need_probe()
+    dmp = BUILD / "av.dmp"
+    if dmp.exists():
+        dmp.unlink()
+    rc, out, err = run_cdbg(["crash", str(exe), "--app", "crash-av",
+                             "--dump", str(dmp)], timeout=180)
+    check(dmp.exists(), "dump 没生成")
+    rc, out, err = run_cdbg(["replay", str(dmp), "--cmd", ".exr -1"], timeout=120)
+    check("c0000005" in out.lower(), out[-400:])
+
+
+def t_step_mode_out():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["step", str(exe), "--app", "write-g",
+                             "--bp", "probe!bump", "--mode", "out",
+                             "--steps", "2"], timeout=120)
+    check("Traceback" not in err, err[-300:])
+
+
+TESTS = [
+    ("A", t_exit_clean), ("A", t_bad_exe), ("A", t_session_bad_exe),
+    ("A", t_crash_av), ("A", t_crash_throw), ("A", t_crash_abort),
+    ("A", t_crash_stack), ("A", t_crash_fpe),
+    ("A", t_timeout_loop), ("A", t_deadlock_hang), ("A", t_threads_run),
+    ("A", t_deep_report), ("A", t_big_report), ("A", t_unicode_watch),
+    ("A", t_prompt_spoof), ("A", t_spam), ("A", t_app_args),
+    ("B", t_gui_run), ("B", t_gui_attach_hang), ("C", t_dll_line_bp),
+    ("C", t_no_pdb), ("C", t_unicode_path), ("C", t_bad_out_dir),
+    ("C", t_replay_missing), ("C", t_x86),
+    ("D", t_formats), ("D", t_report_no_hit), ("D", t_step_to_end),
+    ("D", t_watch_error),
+    ("E", t_help_and_unknown), ("E", t_legacy), ("E", t_concurrent),
+    ("E", t_selftest), ("E", t_cdb_raw), ("E", t_doc_commands),
+    ("F", t_probe_sym_string), ("F", t_probe_no_hit),
+    ("F", t_report_frame), ("F", t_report_thread),
+    ("F", t_ba_run), ("F", t_ba_report),
+    ("F", t_interrupt_timeout), ("F", t_stdin_session),
+    ("F", t_attach_name), ("F", t_crash_json), ("F", t_hang_json_cpu),
+    ("F", t_watch_injection), ("F", t_app_negative),
+    ("F", t_crash_dump_replay), ("F", t_step_mode_out),
+]
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--filter", default="")
+    parser.add_argument("--no-build", action="store_true")
+    args = parser.parse_args()
+
+    if args.no_build:
+        ensure_probe = lambda: PROBE  # noqa: E731
+
+    rows = []
+    for group, fn in TESTS:
+        name = fn.__name__[2:]
+        if args.filter and args.filter not in name:
+            continue
+        start = time.time()
+        try:
+            fn()
+            status, detail = "PASS", ""
+        except Skip as exc:
+            status, detail = "SKIP", str(exc)
+        except AssertionError as exc:
+            status, detail = "FAIL", str(exc)[:160]
+        except Exception as exc:                      # 超时/解析异常都算失败
+            status, detail = "FAIL", "%s: %s" % (type(exc).__name__, exc)
+        rows.append((group, name, status, time.time() - start, detail))
+        print("%-2s %-22s %-4s %6.1fs %s" % (group, name, status,
+                                             time.time() - start, detail))
+
+    total = len(rows)
+    passed = sum(1 for r in rows if r[2] == "PASS")
+    failed = [r for r in rows if r[2] == "FAIL"]
+    skipped = sum(1 for r in rows if r[2] == "SKIP")
+    print("\n%d 项：%d PASS / %d FAIL / %d SKIP" % (total, passed, len(failed), skipped))
+    return 0 if not failed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

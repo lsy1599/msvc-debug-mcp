@@ -1,0 +1,330 @@
+"""cdb 定位、参数拼装、一次性运行、持久会话。
+
+设计要点：
+  - 交给 cdb 的永远是 argv 列表，从不拼 shell 字符串。
+  - 断点命令串由 unquote_cmd() 统一加引号，调用方不用写 \\"。
+  - 默认 -hd（不用调试堆）：Qt 这类程序启动快 3 倍以上，见 SKILL.md。
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+
+# 提示符：0:000>   0:001:x86>   1:000>
+# 提示符必须独占一行：目标程序自己打印的 "0:000> fake" 不能算
+PROMPT_RE = re.compile(r"(?m)^\d+:[0-9a-f]{3}(?::x86)?>\s*$")
+
+
+def find_cdb():
+    """自带的 cdb 优先：它是本 skill 描述的版本；Kits 与 PATH 只是兜底。"""
+    env = os.environ.get("CDBG_CDB")
+    if env:
+        return env
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.dirname(here)          # cdbkit/ 的上一级 = scripts/
+    kits_root = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    for base in (os.path.dirname(root), root):
+        cand = os.path.join(base, "cdb-x64", "cdb.exe")
+        if os.path.isfile(cand):
+            return cand
+    kits = os.path.join(kits_root, r"Windows Kits\10\Debuggers\x64\cdb.exe")
+    if os.path.isfile(kits):
+        return kits
+    return shutil.which("cdb")
+
+
+def child_env(debug_heap=False, sym=None, sym_server=None):
+    """返回子进程环境。
+
+    - 默认关掉调试堆（等价 -hd）
+    - 默认把 _NT_SYMBOL_PATH 固定成本地目录，避免 cdb 去试 srv* 符号服务器
+      （离线时会卡住，输出里还会混进 DBGHELP: Timeout 噪音）
+    - 需要服务器时显式传 sym_server，缓存目录放在临时目录
+    """
+    env = dict(os.environ)
+    if debug_heap:
+        env.pop("_NO_DEBUG_HEAP", None)
+    else:
+        env["_NO_DEBUG_HEAP"] = "1"
+
+    paths = [p for p in ([sym] if isinstance(sym, str) else (sym or [])) if p]
+    if sym_server:
+        cache = os.path.join(env.get("TEMP", "."), "cdbg_symbols")
+        paths.insert(0, "srv*%s*%s" % (cache, sym_server))
+    if paths:
+        env["_NT_SYMBOL_PATH"] = ";".join(paths)
+    return env
+
+
+def quote_cmd(command):
+    """把一段 cdb 命令变成一个可直接放进 argv 的断点命令串。
+
+    cdb 侧语法是  bp <位置> "<命令>" ，内层引号要写成 \\" 。
+    """
+    inner = command.replace('"', r"\"")
+    return '"%s"' % inner
+
+
+class Options(object):
+    """一次调试调用的全部开关，最终翻译成 cdb 的 argv。"""
+
+    def __init__(self, cdb=None, sym=None, lines=True, debug_heap=False,
+                 log=None, append_log=False, evaluator=None, image_path=None,
+                 source_path=None, verbose=False, sym_verbose=False,
+                 child=False, break_on_start=False, sym_server=None, extra=None):
+        self.cdb = cdb or find_cdb()
+        self.sym = [sym] if isinstance(sym, str) else [s for s in (sym or []) if s]
+        self.lines = lines
+        self.debug_heap = debug_heap
+        self.log = log
+        self.append_log = append_log
+        self.evaluator = evaluator      # "MASM" / "C++"
+        self.image_path = image_path
+        self.source_path = source_path
+        self.verbose = verbose
+        self.sym_verbose = sym_verbose
+        self.child = child              # -o：连带调试子进程
+        self.break_on_start = break_on_start  # -bonc
+        self.sym_server = sym_server    # 例 https://msdl.microsoft.com/download/symbols
+        self.extra = list(extra or [])  # 原样透传给 cdb 的参数
+
+    def env(self):
+        return child_env(self.debug_heap, self.sym, self.sym_server)
+
+    def base_argv(self):
+        argv = [self.cdb]
+        if self.lines:
+            argv.append("-lines")
+        if not self.debug_heap:
+            argv.append("-hd")
+        if self.child:
+            argv.append("-o")
+        if self.break_on_start:
+            argv.append("-bonc")
+        if self.sym:
+            argv += ["-y", ";".join(self.sym)]
+        if self.log:
+            argv += ["-loga" if self.append_log else "-logo", self.log]
+        if self.evaluator:
+            argv += ["-ee", self.evaluator]
+        if self.image_path:
+            argv += ["-i", self.image_path]
+        if self.source_path:
+            argv += ["-srcpath", self.source_path]
+        if self.verbose:
+            argv.append("-v")
+        if self.sym_verbose:
+            argv.append("-n")
+        argv += self.extra
+        return argv
+
+
+def launch_argv(opts, exe, commands=None, app_args=None, script=None):
+    argv = opts.base_argv()
+    if script:
+        argv += ["-cf", os.path.abspath(script)]
+    elif commands:
+        argv += ["-c", "; ".join(commands)]
+    argv.append(os.path.abspath(exe))
+    argv += list(app_args or [])
+    return argv
+
+
+def attach_argv(opts, pid=None, commands=None, noninvasive=False, script=None,
+                name=None):
+    argv = opts.base_argv()
+    if noninvasive:
+        argv.append("-pv")
+    if script:
+        argv += ["-cf", os.path.abspath(script)]
+    elif commands:
+        argv += ["-c", "; ".join(commands)]
+    argv += ["-pn" if name else "-p", str(name if name else pid)]
+    return argv
+
+
+def replay_argv(opts, dump, commands=None):
+    argv = opts.base_argv()
+    if commands:
+        argv += ["-c", "; ".join(commands)]
+    argv += ["-z", os.path.abspath(dump)]
+    return argv
+
+
+def run(argv, workdir=None, timeout=120, env=None):
+    """跑一次 cdb，返回 (exit_code, output, timed_out)。"""
+    proc = subprocess.Popen(
+        argv, cwd=workdir, env=env or child_env(),
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        encoding="utf-8", errors="replace",
+    )
+    timed_out = False
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        proc.kill()
+        out, _ = proc.communicate()
+    return proc.returncode, out or "", timed_out
+
+
+class Session(object):
+    """持久 cdb 会话：可以在运行中途加断点、取值，不用重启目标。"""
+
+    def __init__(self, argv, workdir=None, env=None, timeout=60.0,
+                 interrupt_on_timeout=False):
+        self.timeout = timeout
+        self.interrupt_on_timeout = interrupt_on_timeout
+        self._target_pid = None
+        self.proc = subprocess.Popen(
+            argv, cwd=workdir, env=env or child_env(),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        self._buf = ""
+        self._lock = threading.Condition()
+        self._eof = False
+        self._reader = threading.Thread(target=self._pump, daemon=True)
+        self._reader.start()
+
+    def target_pid(self):
+        """目标进程 pid（cdb `|` 里的 id），拿不到返回 None。"""
+        if self._target_pid is None:
+            try:
+                out = self.send("|")
+            except Exception:
+                return None
+            m = re.search(r"id:\s*([0-9a-fA-F]+)", out)
+            if m:
+                self._target_pid = int(m.group(1), 16)
+        return self._target_pid
+
+    def interrupt(self):
+        """打断正在运行的目标，让 cdb 回到提示符。"""
+        pid = self.target_pid()
+        return bool(pid) and debug_break(pid)
+
+    # 后台把 cdb 输出读进缓冲区（cdb 的提示符不带换行，只能按块读）
+    def _pump(self):
+        fd = self.proc.stdout.fileno()
+        while True:
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            text = chunk.decode("utf-8", "replace")
+            with self._lock:
+                self._buf += text
+                self._lock.notify_all()
+        with self._lock:
+            self._eof = True
+            self._lock.notify_all()
+
+    def _wait(self, pattern, timeout):
+        """等到缓冲区里出现 pattern，返回它之后的文本位置。"""
+        deadline = time.time() + timeout
+        with self._lock:
+            while True:
+                m = pattern.search(self._buf)
+                if m:
+                    return m
+                if self._eof and self.proc.poll() is not None:
+                    return None
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise TimeoutError("等待 cdb 输出超时")
+                self._lock.wait(min(remaining, 0.2))
+
+    def sync(self, timeout=None):
+        """等第一条提示符，返回启动横幅。"""
+        m = self._wait(PROMPT_RE, timeout or self.timeout)
+        if m is None:
+            raise RuntimeError(
+                "cdb 在启动阶段就退出了，没进到命令提示符"
+                "（检查 exe 路径、依赖 DLL、架构是否匹配）：\n%s"
+                % self._buf[-2000:])
+        text, self._buf = self._buf[:m.end()], self._buf[m.end():]
+        if self.interrupt_on_timeout:
+            self.target_pid()          # 提前拿到 pid，超时才好打断
+        return text
+
+    def send(self, command):
+        """发一条命令，返回它的输出（到下一个提示符为止）。"""
+        if self.proc.poll() is not None:
+            raise RuntimeError("cdb 已退出")
+        self.proc.stdin.write((command + "\n").encode("utf-8"))
+        self.proc.stdin.flush()
+        try:
+            m = self._wait(PROMPT_RE, self.timeout)
+        except TimeoutError:
+            # 目标卡在死循环/死锁里时，g 永远等不到提示符：打断它
+            if not (self.interrupt_on_timeout and command.strip().startswith("g")):
+                raise
+            if not self.interrupt():
+                raise
+            m = self._wait(PROMPT_RE, 15)
+            if m is None:
+                raise RuntimeError("中断后 cdb 仍未回到提示符")
+            text, self._buf = self._buf[:m.end()], self._buf[m.end():]
+            return clean_output(text, command) + "\n… (已中断)"
+        if m is None:
+            raise RuntimeError("cdb 在命令 %r 后退出" % command)
+        text, self._buf = self._buf[:m.end()], self._buf[m.end():]
+        return clean_output(text, command)
+
+    def alive(self):
+        return self.proc.poll() is None
+
+    def close(self, quit_cmd="q", timeout=10):
+        if self.proc.poll() is None:
+            try:
+                self.proc.stdin.write((quit_cmd + "\n").encode("utf-8"))
+                self.proc.stdin.flush()
+            except (OSError, ValueError):
+                pass
+        try:
+            self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait(timeout=5)
+        return self.proc.returncode
+
+
+def debug_break(pid):
+    """让目标进程产生一次断点异常，调试器随即停下。
+
+    只需要 CREATE_THREAD / VM_OPERATION / VM_WRITE 三个权限，
+    同一用户下的普通进程都能用。
+    """
+    if os.name != "nt":
+        return False
+    import ctypes
+    k32 = ctypes.windll.kernel32
+    access = 0x0002 | 0x0008 | 0x0020
+    handle = k32.OpenProcess(access, False, int(pid))
+    if not handle:
+        return False
+    try:
+        k32.DebugBreakProcess.restype = ctypes.c_bool
+        return bool(k32.DebugBreakProcess(handle))
+    except Exception:
+        return False
+    finally:
+        k32.CloseHandle(handle)
+
+
+def clean_output(text, command=None):
+    """去掉回显的命令行和结尾提示符，保留正文。"""
+    lines = text.splitlines()
+    if command and lines and command in lines[0]:
+        lines = lines[1:]
+    out = []
+    for line in lines:
+        if PROMPT_RE.fullmatch(line.strip()):
+            continue
+        out.append(line)
+    return "\n".join(out).strip("\n")
