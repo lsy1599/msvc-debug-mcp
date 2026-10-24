@@ -85,8 +85,24 @@ def _is_x86_pe(path):
         return False
 
 
+def _find_x86_cdb():
+    """技能自带的 cdb-x86，其次 Windows Kits 里的 32 位调试器。"""
+    root = os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))))          # skill 根目录
+    cands = [os.path.join(root, "cdb-x86", "cdb.exe")]
+    for base in (os.environ.get("ProgramFiles(x86)"),
+                 os.environ.get("ProgramFiles")):
+        if base:
+            cands.append(os.path.join(base, "Windows Kits", "10",
+                                      "Debuggers", "x86", "cdb.exe"))
+    for path in cands:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
 def _x86_ba_hint(a, opts):
-    """x64 cdb 下 32 位目标的数据断点会停在 wow64cpu，给出可用的替代。"""
+    """32 位目标的数据断点要 32 位 cdb，能换就换，换不了再提示。"""
     if not (getattr(a, "ba", None) or []):
         return
     exe = getattr(a, "exe", None)
@@ -94,9 +110,15 @@ def _x86_ba_hint(a, opts):
         return
     if "x86" in os.path.basename(os.path.dirname(opts.cdb)).lower():
         return
+    if getattr(a, "cdb", None):
+        return                                # 用户显式指定了，不换
+    alt = _find_x86_cdb()
+    if alt:
+        opts.cdb = alt
+        _err("x86 目标 + 数据断点：已自动改用 32 位调试器 %s" % alt)
+        return
     _err("提示：x86 目标的 --ba 在 x64 cdb 下会停在 wow64cpu；"
-         "改用 32 位调试器：--cdb \"C:\\Program Files (x86)\\Windows Kits\\10\\Debuggers\\x86\\cdb.exe\"")
-
+         "装一个 32 位 cdb 后用 --cdb 指定（Windows SDK 的 Debugging Tools 自带）")
 
 def _check_exe(path, label="可执行文件"):
     """路径不存在就直接报错，别让 Popen 用不存在的 cwd 抛栈。"""
@@ -160,11 +182,11 @@ def _commands_from(a):
 def cmd_run(a):
     if not _check_exe(a.exe):
         return 2
-    _x86_ba_hint(a, _opts(a))
     if a.script and (a.bp or a.cmd or a.on_hit):
         _err("--script 与 --bp/--cmd/--on-hit 不能同时用（脚本会覆盖命令列表）")
         return 2
     opts = _with_exe_sym(_opts(a), getattr(a, "exe", None))
+    _x86_ba_hint(a, opts)
     cmds = [WOW64_NOISE] + _sxe_prefix(a) + _commands_from(a)
     ba_specs = getattr(a, "ba", None) or []
     if ba_specs:

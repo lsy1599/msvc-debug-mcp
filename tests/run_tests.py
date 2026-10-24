@@ -1077,12 +1077,18 @@ def t_cdb_flag():
     check(rc == 0 and str(cdb) in out, "子命令后置 --cdb 也坏了")
 
 
-def t_x86_ba_hint():
+def t_x86_data_bp():
     exe = build_probe("x86")
+    x86cdb = SKILL / "cdb-x86" / "cdb.exe"
     rc, out, err = run_cdbg(["run", str(exe), "--app", "write-g",
                              "--ba", "w4 probe32!g_sink",
                              "--cmd", "kn 2"], timeout=120)
-    check("x86 目标" in err, "没提示 x86 数据断点的限制：%s" % err[-200:])
+    if x86cdb.exists():
+        check("自动改用" in err, "没自动切到 32 位 cdb：%s" % err[-200:])
+        check("probe32!bump" in out,
+              "数据断点没停在写点：%s" % out[-300:])
+    else:
+        check("x86 目标" in err, "没提示 x86 数据断点的限制：%s" % err[-200:])
 
 
 TESTS = [
@@ -1119,7 +1125,7 @@ TESTS = [
     ("K", t_probe_expr_sugar), ("K", t_source_context), ("K", t_bp_pass),
     ("K", t_extra_cmd), ("K", t_symserver_env),
     ("L", t_long_path_graceful), ("L", t_special_path), ("L", t_break_on_start),
-    ("M", t_toolset_matrix), ("M", t_cdb_flag), ("M", t_x86_ba_hint),
+    ("M", t_toolset_matrix), ("M", t_cdb_flag), ("M", t_x86_data_bp),
 ]
 
 
