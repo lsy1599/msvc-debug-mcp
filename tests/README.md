@@ -5,7 +5,7 @@
 ## 跑
 
 ```bat
-python tests\run_tests.py            :: 全跑，50 项
+python tests\run_tests.py            :: 全跑，70 项
 python tests\run_tests.py --filter crash
 python tests\run_tests.py --no-build :: 复用上次编译的 probe.exe
 ```
@@ -32,6 +32,9 @@ python tests\run_tests.py --no-build :: 复用上次编译的 probe.exe
 | D 报告/单步 | 4 | 三种格式、断点不命中、单步到目标退出、坏 watch 表达式 |
 | E 工具自身 | 6 | 帮助/无参数、旧写法、并发、selftest、cdb 逃生口、**文档一致性**（SKILL.md 里的命令/参数必须真的存在） |
 | F 新能力 | 15 | 选帧/选线程、数据断点、超时打断、stdin 冲突提示、按名附加、`crash --json`、`hang` CPU、watch 注入、负数参数、dump 回放、`gu` |
+| G 底层 | 3 | 回显裁剪不误删、跨块 UTF-8 解码、deferred 断点提示 |
+| H 高级语义 | 17 | 条件断点、on-hit 配对、脚本模式/互斥、非侵入附加、mini dump、dump 报告、裁剪上限、`--full` 寄存器、C++ 首轮异常、模块加载断点、log/record、`replay --json`、hang 状态、symchk |
+| I 覆盖 | 2 | 参数冒烟（18 个参数）、**参数覆盖检查**（新增参数不写测试会红） |
 
 `probe.cpp` 的模式：`exit sleep stdin spam prompt unicode args crash-av crash-throw crash-abort crash-stack crash-fpe loop deadlock threads deep <n> big <n>`。
 

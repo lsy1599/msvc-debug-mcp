@@ -74,6 +74,16 @@ def _check_exe(path, label="可执行文件"):
     return True
 
 
+def _warn_deferred(out, a):
+    """cdb 对未加载模块的行断点会记成 deferred，之后不再重试，必须提示。"""
+    if "adding deferred bp" not in out:
+        return
+    if getattr(a, "reload", None):
+        return
+    _err("断点是 deferred 的（模块还没加载），很可能永不命中；"
+         "DLL 里的源码行断点请加 --reload <dll>")
+
+
 def _reload_cmds(a, exe):
     """exe 自己 + --reload 指定的 DLL，都要在断点之前强制加载符号。"""
     cmds = []
@@ -109,6 +119,9 @@ def _commands_from(a):
 def cmd_run(a):
     if not _check_exe(a.exe):
         return 2
+    if a.script and (a.bp or a.cmd or a.on_hit):
+        _err("--script 与 --bp/--cmd/--on-hit 不能同时用（脚本会覆盖命令列表）")
+        return 2
     opts = _with_exe_sym(_opts(a), getattr(a, "exe", None))
     cmds = _sxe_prefix(a) + _commands_from(a)
     ba_specs = getattr(a, "ba", None) or []
@@ -124,6 +137,7 @@ def cmd_run(a):
                             app_args=a.app, script=a.script)
     code, out, timed = core.run(argv, os.path.dirname(os.path.abspath(a.exe)),
                                 a.timeout, opts.env())
+    _warn_deferred(out, a)
     _print(opts.cdb, out, "exe")
     if timed:
         _err("超时（%ss），已终止" % a.timeout)
@@ -294,6 +308,17 @@ def cmd_dump(a):
 
 def cmd_replay(a):
     opts = _with_exe_sym(_opts(a), getattr(a, "exe", None))
+    if getattr(a, "json", False):
+        cmds = [".ecxr", ".exr -1", "kn 0n100", "dv /t /v", "q"]
+        argv = core.replay_argv(opts, a.dump, cmds)
+        code, out, timed = core.run(argv, None, a.timeout, opts.env())
+        sys.stdout.write(json.dumps({
+            "dump": os.path.abspath(a.dump),
+            "exception": report.parse_exception(out),
+            "stack": report.parse_frames(out),
+            "timed_out": timed,
+        }, ensure_ascii=False, indent=2) + "\n")
+        return 130 if timed else code
     cmds = list(a.cmd or []) or ["kn 20", "q"]
     if not cmds[-1].startswith("q"):
         cmds.append("q")
@@ -329,7 +354,12 @@ def cmd_hang(a):
         current = None
         for line in out.splitlines():
             if "Id:" in line and "Suspend:" in line:
-                current = {"header": line.strip(), "frames": []}
+                m_sus = re.search(r"Suspend:\s*(\d+)", line)
+                current = {"header": line.strip(),
+                           "suspend": int(m_sus.group(1)) if m_sus else None,
+                           "frozen": ("Unfrozen" not in line
+                                      and "Frozen" in line),
+                           "frames": []}
                 threads.append(current)
             elif current is not None:
                 m = frame_re.match(line)
@@ -398,7 +428,7 @@ def cmd_report(a):
                 if a.bp:
                     session.send("bp %s" % a.bp)
                 try:
-                    session.send("g")
+                    _warn_deferred(session.send("g"), a)
                 except Exception:
                     pass          # 目标跑完退出：拿已停止时的现场
         else:
@@ -466,7 +496,7 @@ def cmd_step(a):
         for ev in (a.sxe or []):
             session.send("sxe %s" % ev)
         session.send("bp %s" % a.bp)
-        session.send("g")
+        _warn_deferred(session.send("g"), a)
         rows = report.run_steps(session, a.mode, a.steps, a.watch,
                                 _limits(a).get("value_chars", 60))
     finally:
@@ -833,6 +863,7 @@ def build_parser():
     rp.add_argument("dump")
     common(rp)
     rp.add_argument("--cmd", action="append")
+    rp.add_argument("--json", action="store_true", help="结构化输出")
     rp.set_defaults(func=cmd_replay)
 
     hg = sub.add_parser("hang", help="卡死快照")

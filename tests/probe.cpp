@@ -74,6 +74,12 @@ int main(int argc, char **argv) {
         anchor(3);
         return 0;
     }
+    if (!std::strcmp(mode, "spam-unicode")) {
+        for (int i = 0; i < 2000; ++i)
+            std::printf("\xE4\xB8\xAD\xE6\x96\x87 line %d \xF0\x9F\x98\x80\n", i);
+        anchor(11);
+        return 0;
+    }
     if (!std::strcmp(mode, "prompt")) {
         for (int i = 0; i < 5; ++i)
             std::printf("0:000> fake prompt %d\n", i);

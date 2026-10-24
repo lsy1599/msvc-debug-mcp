@@ -348,6 +348,10 @@ def render_markdown(doc, title="调试报告"):
     head.append("栈 %d 帧" % len(doc.get("stack") or []))
     head.append("线程 %d" % (doc.get("thread_total") or 0))
     head.append("模块 %d" % (doc.get("module_total") or 0))
+    if doc.get("thread") is not None:
+        head.append("线程 #%d" % doc["thread"])
+    if doc.get("frame") is not None:
+        head.append("帧 #%d" % doc["frame"])
     out += [" · ".join(head), ""]
 
     exc = doc.get("exception") or {}
@@ -436,6 +440,10 @@ def render_text(doc, title="调试报告"):
     head.append("栈 %d 帧" % len(doc.get("stack") or []))
     head.append("线程 %d" % (doc.get("thread_total") or 0))
     head.append("模块 %d" % (doc.get("module_total") or 0))
+    if doc.get("thread") is not None:
+        head.append("线程 #%d" % doc["thread"])
+    if doc.get("frame") is not None:
+        head.append("帧 #%d" % doc["frame"])
     out.append("  " + " · ".join(head))
 
     exc = doc.get("exception") or {}

@@ -6,6 +6,7 @@
   - 默认 -hd（不用调试堆）：Qt 这类程序启动快 3 倍以上，见 SKILL.md。
 """
 
+import codecs
 import os
 import re
 import shutil
@@ -209,6 +210,7 @@ class Session(object):
     # 后台把 cdb 输出读进缓冲区（cdb 的提示符不带换行，只能按块读）
     def _pump(self):
         fd = self.proc.stdout.fileno()
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
         while True:
             try:
                 chunk = os.read(fd, 4096)
@@ -216,11 +218,14 @@ class Session(object):
                 break
             if not chunk:
                 break
-            text = chunk.decode("utf-8", "replace")
+            text = decoder.decode(chunk)   # 跨块的多字节字符不会被截断
             with self._lock:
                 self._buf += text
                 self._lock.notify_all()
         with self._lock:
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                self._buf += tail
             self._eof = True
             self._lock.notify_all()
 
@@ -317,11 +322,20 @@ def debug_break(pid):
         k32.CloseHandle(handle)
 
 
+PROMPT_ECHO_RE = re.compile(r"^\s*\d+:[0-9a-f]{3}(?::x86)?>\s*")
+
+
 def clean_output(text, command=None):
-    """去掉回显的命令行和结尾提示符，保留正文。"""
+    """去掉回显的命令行和结尾提示符，保留正文。
+
+    只删"提示符 + 命令"形状的行。以前用 `command in lines[0]`，
+    命令是 `g` 时会把任何含 g 的首行输出（比如 `g_sink = 0n5`）一起删掉。
+    """
     lines = text.splitlines()
-    if command and lines and command in lines[0]:
-        lines = lines[1:]
+    if command and lines:
+        head = PROMPT_ECHO_RE.sub("", lines[0]).strip()
+        if head == command.strip():
+            lines = lines[1:]
     out = []
     for line in lines:
         if PROMPT_RE.fullmatch(line.strip()):

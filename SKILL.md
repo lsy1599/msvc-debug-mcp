@@ -31,7 +31,7 @@ python scripts\cdbg.py run app.exe --bp app!LoadConfig --on-hit "?? cfg.count; g
 ```
 
 - `q` 杀掉目标；`qd` 分离、让目标继续跑。
-- 想跑自己写好的 `.cdb` 脚本：`run app.exe --script 脚本.cdb`（本 skill 从不替你生成脚本）。
+- 想跑自己写好的 `.cdb` 脚本：`run app.exe --script 脚本.cdb`（本 skill 从不替你生成脚本）。脚本和 `--bp/--cmd/--on-hit` 互斥，同时给会直接报错——脚本会覆盖命令列表。
 - 下文表格里的 `bp` / `dv` / `kn` 之类是 **cdb 内部命令**，作为 `--cmd` / `--on-hit` 的内容传进去，不用你自己去调 cdb 进程。
 - 一次运行要在多处停下：把多个 `--bp` / `--cmd` 排好序，或用 `probe` 的 JSON 任务。
 
@@ -80,7 +80,7 @@ python scripts\cdbg.py session app.exe --interrupt-on-timeout --timeout 5
 
 | 动作 | 命令 |
 |---|---|
-| 断点：函数 / 源码行 / 条件 | `bp app!func` / `` bp `file.cpp:12` `` / `bp app!func ".if (x==5) {gc}"` |
+| 断点：函数 / 源码行 / 条件 | `bp app!func` / `` bp `file.cpp:12` `` / `bp app!func ".if (poi(x)>=5) {} .else {gc}"` |
 | 一次性断点 | `bp /1 app!func`（命中一次自动删除） |
 | 重载函数 | `bm app!Class::Method`（`bp` 会报 Ambiguous symbol） |
 | 模块还没加载 | `bu app!func`，或 `sxe ld:app.dll; g` 之后再 `bp` |
@@ -103,7 +103,7 @@ python scripts\cdbg.py session app.exe --interrupt-on-timeout --timeout 5
 | 看源码 | `lsf <绝对路径>\file.cpp; ls 25,8` |
 | 最后一次异常 | `.exr -1`；dump 里用 `.ecxr` 切到异常上下文 |
 | 崩溃分析 | `!analyze -v`（慢，见「扩展命令与系统符号」） |
-| 存 dump / 回看 | `python scripts\cdbg.py dump --pid <pid> --out x.dmp` / `python scripts\cdbg.py replay x.dmp` |
+| 存 dump / 回看 | `python scripts\cdbg.py dump --pid <pid> --out x.dmp` / `python scripts\cdbg.py replay x.dmp`（`--json` 出结构化异常+栈） |
 | 模块 / 符号 | `lm`、`x module!pattern` |
 | 符号状态与排障 | `lm`（看 `deferred` / `private pdb symbols`）、`.reload /f <模块>`、`!sym noisy`、`.sympath` |
 | 退出 | `q`（杀）/ `qd`（分离） |
@@ -112,7 +112,7 @@ python scripts\cdbg.py session app.exe --interrupt-on-timeout --timeout 5
 
 ### 源码行断点必须先加载符号
 
-`` bp `file.cpp:12` `` 只能对**符号已经加载**的模块解析。本 skill 自带的 cdb（10.0.29661）在符号未加载时把断点记成 deferred，然后**再也不重试**：`g` 会把程序跑完，断点一次都不命中。唯一的线索是启动横幅里那行 `could not be resolved, adding deferred bp`——看着像跑成功了，其实什么都没验证。
+`` bp `file.cpp:12` `` 只能对**符号已经加载**的模块解析。本 skill 自带的 cdb（10.0.29661）在符号未加载时把断点记成 deferred，然后**再也不重试**：`g` 会把程序跑完，断点一次都不命中。唯一的线索是启动横幅里那行 `could not be resolved, adding deferred bp`——看着像跑成功了，其实什么都没验证。`run`/`report`/`step` 现在会检测这行并提醒你加 `--reload`。
 
 在同一个 `-c` 里先强制加载，再下断点：
 
@@ -122,6 +122,25 @@ python scripts\cdbg.py session app.exe --interrupt-on-timeout --timeout 5
 
 - 模块名**必须带扩展名**：`.reload /f app` 静默无效。用 `x app!<任意符号>` 引一下也会触发加载。
 - 符号断点 `bp app!func` 不受影响——查符号这个动作本身就会加载 PDB。
+
+### 条件断点怎么写字
+
+`bp` 后面引号里的东西**不是条件，是命中后执行的命令**。所以条件要写成"不满足就继续跑"：
+
+```
+bp app!work ".if (poi(app!counter) >= 100) {} .else {gc}"
+```
+
+- `.if (cond) {} .else {gc}`：条件成立就停下，不成立自动继续。
+- **表达式里符号是地址**（MASM 规则），取值要 `poi()`：`poi(app!counter)`、`poi(ptr) + 8`。
+  写裸 `counter >= 100` 比较的是地址，几乎永远成立，看起来像"条件没生效"。
+- 走封装时用 `--on-hit` 传这段命令，别塞进 `--bp`：
+
+```bat
+python scripts\cdbg.py run app.exe --bp app!work --on-hit ".if (poi(app!counter)>=100) {} .else {gc}" --cmd g
+```
+
+实测：`--bp probe!bump --on-hit ".if (poi(g_sink)>=6) {} .else {gc}"` 会一直跑到 `g_sink==6` 才停。
 
 ### 进 DLL 里调试
 
@@ -514,7 +533,7 @@ python scripts\cdbg.py step app.exe --bp app!Editor::onPaint --steps 10 --watch 
 
 ## 边界测试与已知边界
 
-自带回归套件，覆盖终端/GUI/崩溃/卡死/符号/路径/报告/工具自身错误路径，共 50 项：
+自带回归套件，覆盖终端/GUI/崩溃/卡死/符号/路径/报告/工具自身错误路径，共 70 项：
 
 ```bat
 python tests\run_tests.py             :: 全跑
@@ -531,6 +550,8 @@ python tests\run_tests.py --filter crash
 | 容器元素极多 | 展开默认 24 行，`--full` 200 行，其余标 `… 已截断` |
 | 目标自己打印 `0:000>` | 不会骗到会话：提示符必须独占一行 |
 | 缺 PDB | 栈只有地址、变量不可见；`symbols --symchk` 可确认 |
+| 条件断点写错形状 | cdb 不报错、静默变成普通断点；用 `.if (poi(x)>=N) {} .else {gc}`，符号要 `poi()` 取值 |
+| 输出含多字节字符 | 按 UTF-8 增量解码，跨 4 KB 块的中文/emoji 不会变 `�` |
 | 路径含中文或空格 | 可用，`dump` 的落盘路径同样可用 |
 | 32 位目标 | x64 cdb 可直接调，断点/栈正常 |
 | `--timeout` 到点 | kill 目标并返回 130，不留残留进程 |

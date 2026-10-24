@@ -612,6 +612,244 @@ def t_step_mode_out():
     check("Traceback" not in err, err[-300:])
 
 
+def t_echo_strip_unit():
+    sys.path.insert(0, str(SKILL / "scripts"))
+    from cdbkit.core import clean_output
+    check(clean_output("g_sink = 0n5\n0:000> ", "g") == "g_sink = 0n5",
+          "值里含 g 的首行被删了")
+    check(clean_output("0:000> g\nBreakpoint 0 hit\n", "g") == "Breakpoint 0 hit",
+          "提示符回显没被去掉")
+
+
+def t_utf8_chunk():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["run", str(exe), "--app", "spam-unicode",
+                             "--cmd", "g", "--timeout", "60"], timeout=120)
+    check("\ufffd" not in out, "输出里有替换字符（分块解码把中文切坏了）")
+    check("中文" in out, "中文输出丢了")
+
+
+def t_deferred_warning():
+    if not DOC_OPEN.exists():
+        raise Skip("没有 DocumentOpenTest.exe")
+    rc, out, err = run_cdbg(["run", str(DOC_OPEN), "--bp",
+                             "`C:\\workspace\\cpp\\Designer\\Libs\\Framework\\document\\DocumentManager.cpp:100`",
+                             "--cmd", "g", "--timeout", "60"], timeout=120)
+    check("deferred 的" in err, "没提示 deferred 断点")
+
+
+def t_cond_breakpoint():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["run", str(exe), "--app", "write-g",
+                             "--bp", "probe!bump", "--on-hit",
+                             ".if (poi(g_sink)>=6) {} .else {gc}",
+                             "--cmd", "g", "--cmd", "?? g_sink"], timeout=120)
+    check("0n6" in out, out[-400:])
+
+
+def t_on_hit_pairing():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["run", str(exe), "--app", "exit",
+                             "--bp", "probe!main", "--on-hit", "? 1",
+                             "--on-hit", "? 2"], timeout=60)
+    check(rc != 0, "多出来的 --on-hit 应该报错")
+    check("--on-hit" in (out + err), out[-200:] + err[-200:])
+
+
+def _write_script(lines):
+    BUILD.mkdir(exist_ok=True)
+    path = BUILD / "t.cdb"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def t_script_mode():
+    exe = need_probe()
+    script = _write_script([".reload /f probe.exe", "bp probe!anchor", "g",
+                            "? 1+1", "q"])
+    rc, out, err = run_cdbg(["run", str(exe), "--app", "unicode",
+                             "--script", str(script)], timeout=120)
+    check("2 =" in out, out[-300:])
+
+
+def t_script_conflict():
+    exe = need_probe()
+    script = _write_script(["q"])
+    rc, out, err = run_cdbg(["run", str(exe), "--script", str(script),
+                             "--cmd", "? 1+1"], timeout=60)
+    check(rc == 2, "rc=%s" % rc)
+    check("不能同时用" in err, err[-200:])
+
+
+def t_noninvasive_attach():
+    exe = need_probe()
+    proc = subprocess.Popen([str(exe), "sleep", "30"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(0.8)
+        rc, out, err = run_cdbg(["attach", str(proc.pid), "--noninvasive"],
+                                timeout=90)
+        check("Id:" in out, out[-300:])
+        check(proc.poll() is None, "noninvasive 附加把目标杀了")
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+def t_dump_mini():
+    exe = need_probe()
+    proc = subprocess.Popen([str(exe), "sleep", "30"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(0.8)
+        dmp = BUILD / "mini.dmp"
+        if dmp.exists():
+            dmp.unlink()
+        rc, out, err = run_cdbg(["dump", "--pid", str(proc.pid), "--kind", "mini",
+                                 "--out", str(dmp)], timeout=90)
+        check(dmp.exists(), "mini dump 没生成")
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+def t_report_from_dump():
+    exe = need_probe()
+    dmp = BUILD / "full.dmp"
+    if dmp.exists():
+        dmp.unlink()
+    proc = subprocess.Popen([str(exe), "sleep", "30"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(0.8)
+        rc, out, err = run_cdbg(["dump", "--pid", str(proc.pid), "--out", str(dmp)],
+                                timeout=120)
+        check(dmp.exists(), "dump 没生成")
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+    rc, out, err = run_cdbg(["report", "--dump", str(dmp), "--format", "json"],
+                            timeout=120)
+    doc = json.loads(out)
+    check(doc.get("frame_total", 0) > 0, "dump 报告没有栈")
+
+
+def t_report_max_limits():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["report", str(exe), "--app", "deep", "--app", "100",
+                             "--bp", "probe!anchor", "--max-frames", "3",
+                             "--max-threads", "2", "--max-modules", "3",
+                             "--max-value-chars", "10", "--format", "json"],
+                            timeout=120)
+    doc = json.loads(out)
+    check(len(doc["stack"]) == 3, "帧数没被限制：%d" % len(doc["stack"]))
+    check(len(doc["modules"]) <= 3, "模块数没被限制")
+    check(len(doc["threads"]) <= 2, "线程数没被限制")
+
+
+def t_full_report():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["report", str(exe), "--app", "unicode",
+                             "--bp", "probe!anchor", "--full", "--format", "json"],
+                            timeout=120)
+    doc = json.loads(out)
+    check(doc.get("registers"), "--full 没带寄存器")
+
+
+def t_first_chance_cpp():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["crash", str(exe), "--app", "crash-throw",
+                             "--sxe", "eh"], timeout=120)
+    check("e06d7363" in out.lower(), out[-400:])
+    rc, out, err = run_cdbg(["crash", str(exe), "--app", "crash-av",
+                             "--first-chance"], timeout=120)
+    check("c0000005" in out.lower(), out[-400:])
+
+
+def t_symbols_symchk():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["symbols", str(exe), "--symchk"], timeout=120)
+    check("Traceback" not in err, err[-300:])
+    check("符号状态" in err, err[-300:])
+
+
+def t_sxe_modload():
+    if not DOC_OPEN.exists():
+        raise Skip("没有 DocumentOpenTest.exe")
+    rc, out, err = run_cdbg(["run", str(DOC_OPEN), "--sxe", "ld:Framework.dll",
+                             "--cmd", "g", "--timeout", "60"], timeout=120)
+    check("ModLoad" in out and "Framework.dll" in out, out[-400:])
+
+
+def t_log_and_record():
+    exe = need_probe()
+    log = BUILD / "run.log"
+    if log.exists():
+        log.unlink()
+    run_cdbg(["run", str(exe), "--app", "exit", "--cmd", "g", "--log", str(log)],
+             timeout=60)
+    check(log.exists() and log.stat().st_size > 0, "--log 没落盘")
+
+    rec = BUILD / "session.txt"
+    if rec.exists():
+        rec.unlink()
+    run_cdbg(["session", str(exe), "--app", "sleep", "--app", "5",
+              "--record", str(rec)], timeout=60, stdin_text="? 1+1\nq\n")
+    check(rec.exists() and rec.stat().st_size > 0, "--record 没落盘")
+
+
+def t_replay_json():
+    exe = need_probe()
+    dmp = BUILD / "av.dmp"
+    if dmp.exists():
+        dmp.unlink()
+    run_cdbg(["crash", str(exe), "--app", "crash-av", "--dump", str(dmp)],
+             timeout=120)
+    rc, out, err = run_cdbg(["replay", str(dmp), "--json"], timeout=120)
+    doc = json.loads(out)
+    check(doc["exception"]["code"].lower() == "c0000005",
+          doc["exception"].get("code"))
+
+
+def t_hang_state():
+    exe = need_probe()
+    proc = subprocess.Popen([str(exe), "sleep", "30"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(0.8)
+        rc, out, err = run_cdbg(["hang", str(proc.pid), "--json"], timeout=90)
+        doc = json.loads(out)
+        check(doc["threads"], "没线程")
+        check(doc["threads"][0].get("suspend") is not None, "没解析 suspend")
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+def t_flag_smoke():
+    exe = need_probe()
+    base = ["run", str(exe), "--app", "exit", "--cmd", "g", "--timeout", "30"]
+    variants = [
+        ["--debug-heap"], ["--no-lines"], ["--verbose"], ["--sym-verbose"],
+        ["--sym", str(exe.parent)], ["--image-path", str(exe.parent)],
+        ["--source-path", str(HERE)], ["--eval", "C++"], ["--child"],
+        ["--no-reload"],
+    ]
+    for extra in variants:
+        rc, out, err = run_cdbg(base + extra, timeout=90)
+        check("Traceback" not in err, "%s -> %s" % (extra, err[-200:]))
+
+
+def t_flag_coverage():
+    import re
+    cli = (SKILL / "scripts/cdbkit/cli.py").read_text(encoding="utf-8")
+    tests = Path(__file__).read_text(encoding="utf-8")
+    decorative = {"--cdb", "--sym-server", "--break-on-start", "--no-quit"}
+    flags = sorted(set(re.findall(r'add_argument\("(--[a-z][a-z-]*)"', cli)))
+    missing = [f for f in flags if f not in tests and f not in decorative]
+    check(not missing, "这些参数没有测试：%s" % ", ".join(missing))
+
+
 TESTS = [
     ("A", t_exit_clean), ("A", t_bad_exe), ("A", t_session_bad_exe),
     ("A", t_crash_av), ("A", t_crash_throw), ("A", t_crash_abort),
@@ -633,6 +871,15 @@ TESTS = [
     ("F", t_attach_name), ("F", t_crash_json), ("F", t_hang_json_cpu),
     ("F", t_watch_injection), ("F", t_app_negative),
     ("F", t_crash_dump_replay), ("F", t_step_mode_out),
+    ("G", t_echo_strip_unit), ("G", t_utf8_chunk), ("G", t_deferred_warning),
+    ("H", t_cond_breakpoint), ("H", t_on_hit_pairing),
+    ("H", t_script_mode), ("H", t_script_conflict),
+    ("H", t_noninvasive_attach), ("H", t_dump_mini),
+    ("H", t_report_from_dump), ("H", t_report_max_limits),
+    ("H", t_full_report), ("H", t_first_chance_cpp), ("H", t_sxe_modload),
+    ("H", t_log_and_record), ("H", t_replay_json), ("H", t_hang_state),
+    ("H", t_symbols_symchk),
+    ("I", t_flag_smoke), ("I", t_flag_coverage),
 ]
 
 
