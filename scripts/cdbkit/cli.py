@@ -66,6 +66,9 @@ def _opts(a):
     )
 
 
+WOW64_NOISE = "sxd 4000001f"   # x86 目标在 x64 cdb 下的首次断点，静默掉
+
+
 def _check_exe(path, label="可执行文件"):
     """路径不存在就直接报错，别让 Popen 用不存在的 cwd 抛栈。"""
     if path and not os.path.isfile(path):
@@ -132,7 +135,7 @@ def cmd_run(a):
         _err("--script 与 --bp/--cmd/--on-hit 不能同时用（脚本会覆盖命令列表）")
         return 2
     opts = _with_exe_sym(_opts(a), getattr(a, "exe", None))
-    cmds = _sxe_prefix(a) + _commands_from(a)
+    cmds = [WOW64_NOISE] + _sxe_prefix(a) + _commands_from(a)
     ba_specs = getattr(a, "ba", None) or []
     if ba_specs:
         # 初始断点处没有线程上下文，ba 会报“hardware breakpoints cannot be set”；
@@ -157,7 +160,7 @@ def cmd_crash(a):
     if not _check_exe(a.exe):
         return 2
     opts = _with_exe_sym(_opts(a), getattr(a, "exe", None))
-    cmds = _reload_cmds(a, a.exe)
+    cmds = [WOW64_NOISE] + _reload_cmds(a, a.exe)
     cmds += _sxe_prefix(a)
     if a.first_chance and not (a.sxe or []):
         cmds.append("sxe av")
@@ -203,6 +206,10 @@ def cmd_session(a):
         session.close("q")
         _err(str(exc))
         return 2
+    try:
+        session.send(WOW64_NOISE)
+    except Exception:
+        pass
     sys.stdout.write(banner + "\n")
     sys.stdout.flush()
     record = open(a.record, "w", encoding="utf-8") if a.record else None
@@ -276,6 +283,7 @@ def cmd_attach(a):
         cmds = ["~", "~*k 8", "!runaway"]
     if not cmds[-1].startswith("q"):
         cmds.append("qd")
+    cmds = [WOW64_NOISE] + cmds
     if not a.pid and not getattr(a, "name", None):
         _err("要么给 pid，要么给 --name")
         return 2
@@ -419,6 +427,10 @@ def cmd_report(a):
             _err(str(exc))
             return 2
         if mode == "exe":
+            try:
+                session.send(WOW64_NOISE)
+            except Exception:
+                pass
             for cmd in _reload_cmds(a, a.exe):
                 session.send(cmd)
             for ev in (a.sxe or []):
@@ -511,6 +523,10 @@ def cmd_step(a):
         except Exception as exc:
             _err(str(exc))
             return 2
+        try:
+            session.send(WOW64_NOISE)
+        except Exception:
+            pass
         for cmd in _reload_cmds(a, a.exe):
             session.send(cmd)
         # 源码级单步：cdb 默认汇编单步，l+t 才按源码行走

@@ -5,7 +5,7 @@
 ## 跑
 
 ```bat
-python tests\run_tests.py            :: 全跑，81 项
+python tests\run_tests.py            :: 全跑，82 项
 python tests\run_tests.py --filter crash
 python tests\run_tests.py --no-build :: 复用上次编译的 probe.exe
 ```
@@ -38,6 +38,7 @@ python tests\run_tests.py --no-build :: 复用上次编译的 probe.exe
 | J 可靠性 | 3 | 孤儿进程回收、解析器模糊输入（1500 例）、性能门禁（run<5s / report<8s） |
 | K 新功能 | 5 | probe 表达式糖、源码上下文、断点跳次数、报告内附加命令、符号服务器环境 |
 | L 边界 | 3 | 超长路径干净报错、特殊字符目录、`--break-on-start` |
+| M 工具链 | 1 | 本机每一代 MSVC 工具集（v141/v142/v143…）编译后都能解析行号 |
 
 `probe.cpp` 的模式：`exit sleep stdin spam prompt unicode args crash-av crash-throw crash-abort crash-stack crash-fpe loop deadlock threads deep <n> big <n>`。
 

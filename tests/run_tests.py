@@ -418,6 +418,12 @@ def t_x86():
     exe = build_probe("x86")
     rc, out, err = run_cdbg(["run", str(exe), "--app", "exit", "--cmd", "g"], timeout=120)
     check("Traceback" not in err, err[-300:])
+    rc, out, err = run_cdbg(["report", str(exe), "--app", "unicode",
+                             "--bp", "probe32!anchor", "--format", "json"], timeout=120)
+    doc = json.loads(out)
+    frame = (doc.get("stack") or [{}])[0]
+    check(frame.get("line"), "x86 没解析出源码行（WOW64 断点没跳过？）")
+    check(doc.get("locals"), "x86 没取到局部变量")
 
 
 def t_doc_commands():
@@ -1007,6 +1013,60 @@ def t_break_on_start():
     check(rc == 0, "rc=%s" % rc)
 
 
+def _vs_toolsets():
+    """返回 (vcvars64.bat, [工具集版本前缀])，找不到 VS 就返回 (None, [])。"""
+    roots = [Path(r"C:\Program Files\Microsoft Visual Studio"),
+             Path(r"C:\Program Files (x86)\Microsoft Visual Studio")]
+    for root in roots:
+        if not root.exists():
+            continue
+        for vcvars in root.glob("*/*/VC/Auxiliary/Build/vcvars64.bat"):
+            tools = vcvars.parents[3] / "VC" / "Tools" / "MSVC"
+            if not tools.is_dir():
+                continue
+            vers = []
+            for d in tools.iterdir():
+                parts = d.name.split(".")
+                if len(parts) >= 2:
+                    vers.append(".".join(parts[:2]))
+            if vers:
+                return vcvars, sorted(set(vers))
+    return None, []
+
+
+def t_toolset_matrix():
+    """同一份源码用各代 MSVC 工具集编译，cdb 都要能读到符号/行号。"""
+    vcvars, vers = _vs_toolsets()
+    if not vcvars:
+        raise Skip("没装 Visual Studio")
+    tested = []
+    for ver in vers:
+        out = BUILD / ("ts_" + ver.replace(".", ""))
+        out.mkdir(parents=True, exist_ok=True)
+        bat = BUILD / ("build_ts.bat")
+        bat.write_text(
+            '@echo off\r\ncall "%s" -vcvars_ver=%s >nul\r\n'
+            'cl /nologo /Zi /EHsc /std:c++17 /W3 /Fe:"%s\\probe.exe" '
+            '/Fd:"%s\\probe.pdb" "%s"\r\n'
+            % (vcvars, ver, out, out, SKILL / "tests" / "probe.cpp"),
+            encoding="ascii")
+        subprocess.run(["cmd", "/c", str(bat)], capture_output=True, timeout=300)
+        exe = out / "probe.exe"
+        if not exe.exists():
+            continue
+        rc, text, err = run_cdbg(["report", str(exe), "--app", "unicode",
+                                  "--bp", "probe!anchor", "--format", "json"],
+                                 timeout=120)
+        try:
+            doc = json.loads(text)
+        except Exception:
+            raise AssertionError("%s 的报告不是 JSON：%s" % (ver, text[:200]))
+        frame = (doc.get("stack") or [{}])[0]
+        check(frame.get("line"), "%s 编译的 PDB 没解析出行号" % ver)
+        tested.append(ver)
+    check(tested, "一个工具集都没测到")
+
+
 TESTS = [
     ("A", t_exit_clean), ("A", t_bad_exe), ("A", t_session_bad_exe),
     ("A", t_crash_av), ("A", t_crash_throw), ("A", t_crash_abort),
@@ -1041,6 +1101,7 @@ TESTS = [
     ("K", t_probe_expr_sugar), ("K", t_source_context), ("K", t_bp_pass),
     ("K", t_extra_cmd), ("K", t_symserver_env),
     ("L", t_long_path_graceful), ("L", t_special_path), ("L", t_break_on_start),
+    ("M", t_toolset_matrix),
 ]
 
 

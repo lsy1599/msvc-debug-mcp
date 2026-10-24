@@ -75,6 +75,10 @@ def run_job(job, cdb=None):
     result = {"exe": exe, "stops": []}
     try:
         session.sync()
+        try:
+            session.send("sxd 4000001f")   # x86 目标在 x64 cdb 下的首次断点
+        except Exception:
+            pass
         for stop in job.get("stops", []):
             entry = {"bp": stop.get("bp"), "hits": [], "error": None}
             result["stops"].append(entry)
