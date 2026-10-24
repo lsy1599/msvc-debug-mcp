@@ -71,6 +71,11 @@ def _check_exe(path, label="可执行文件"):
     if path and not os.path.isfile(path):
         _err("找不到%s：%s" % (label, path))
         return False
+    if path and len(os.path.abspath(path)) > 258:
+        _err("路径过长（%d 字符，Windows/cdb 限制 260）：%s\n"
+             "用 subst 映射一个短盘符，或把文件挪到短路径再调"
+             % (len(os.path.abspath(path)), path))
+        return False
     return True
 
 
@@ -106,10 +111,14 @@ def _commands_from(a):
         raise SystemExit("--on-hit 比 --bp 多")
     cmds = []
     for i, spec in enumerate(bps):
+        pass_n = ""
+        passes = getattr(a, "bp_pass", None) or []
+        if i < len(passes) and passes[i]:
+            pass_n = " %d" % passes[i]
         if i < len(ons):
-            cmds.append("bp %s %s" % (spec, core.quote_cmd(ons[i])))
+            cmds.append("bp %s%s %s" % (spec, pass_n, core.quote_cmd(ons[i])))
         else:
-            cmds.append("bp %s" % spec)
+            cmds.append("bp %s%s" % (spec, pass_n))
     cmds += list(getattr(a, "cmd", None) or [])
     if not getattr(a, "no_quit", False):
         cmds.append("q")
@@ -211,7 +220,7 @@ def cmd_session(a):
             line = line.strip()
             if not line:
                 continue
-            if line in ("quit", "q!", "exit"):
+            if line in ("q", "quit", "q!", "exit"):
                 break
             try:
                 out = session.send(line)
@@ -426,7 +435,10 @@ def cmd_report(a):
                     pass
             else:
                 if a.bp:
-                    session.send("bp %s" % a.bp)
+                    pass_n = ""
+                    if getattr(a, "bp_pass", None):
+                        pass_n = " %d" % a.bp_pass[0]
+                    session.send("bp %s%s" % (a.bp, pass_n))
                 try:
                     _warn_deferred(session.send("g"), a)
                 except Exception:
@@ -445,6 +457,16 @@ def cmd_report(a):
         doc = report.collect(session, a.watch, _limits(a), a.full)
         doc["thread"] = thread_sel
         doc["frame"] = frame_sel
+        extra = []
+        for cmd in (getattr(a, "cmd", None) or []):
+            try:
+                extra.append({"cmd": cmd, "out": session.send(cmd)})
+            except Exception as exc:
+                extra.append({"cmd": cmd, "out": "<error: %s>" % exc})
+        if extra:
+            doc["extra"] = extra
+        if getattr(a, "source", None):
+            doc["source"] = report.read_source(doc, a.source)
     finally:
         session.close("q")
 
@@ -772,6 +794,8 @@ def build_parser():
     common(run)
     run.add_argument("--bp", action="append", help="断点位置，可重复")
     run.add_argument("--on-hit", action="append", help="对应断点的命令串")
+    run.add_argument("--bp-pass", type=int, action="append",
+                     help="对应断点跳过前 N 次命中")
     run.add_argument("--cmd", action="append", help="普通 cdb 命令，可重复")
     run.add_argument("--ba", action="append", help='数据断点，如 "w4 probe!g_sink"')
     run.add_argument("--script", help="-cf 脚本文件")
@@ -823,6 +847,9 @@ def build_parser():
     rep.add_argument("--max-value-chars", type=int)
     rep.add_argument("--app", action="append", default=[])
     rep.add_argument("--ba", action="append", help='数据断点，如 "w4 probe!g_sink"')
+    rep.add_argument("--cmd", action="append", help="收集前后执行一条命令，输出附在报告里")
+    rep.add_argument("--source", type=int, metavar="N", help="附上当前行前后 N 行源码")
+    rep.add_argument("--bp-pass", type=int, action="append", help="断点跳过前 N 次命中")
     rep.add_argument("--frame", type=int, help="切到第 N 个栈帧再收集（看调用者的变量）")
     rep.add_argument("--thread", type=int, help="切到第 N 个线程再收集")
     common(rep)

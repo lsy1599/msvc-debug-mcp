@@ -533,7 +533,7 @@ python scripts\cdbg.py step app.exe --bp app!Editor::onPaint --steps 10 --watch 
 
 ## 边界测试与已知边界
 
-自带回归套件，覆盖终端/GUI/崩溃/卡死/符号/路径/报告/工具自身错误路径，共 70 项：
+自带回归套件，覆盖终端/GUI/崩溃/卡死/符号/路径/报告/工具自身错误路径，共 81 项：
 
 ```bat
 python tests\run_tests.py             :: 全跑
@@ -550,6 +550,8 @@ python tests\run_tests.py --filter crash
 | 容器元素极多 | 展开默认 24 行，`--full` 200 行，其余标 `… 已截断` |
 | 目标自己打印 `0:000>` | 不会骗到会话：提示符必须独占一行 |
 | 缺 PDB | 栈只有地址、变量不可见；`symbols --symchk` 可确认 |
+| 路径 > 260 字符 | Windows/cdb 的硬限制；工具直接报「路径过长」，用 `subst` 映射短盘符 |
+| 父进程被杀 | cdb 和目标进程由 Job 对象托管，会一起回收，不留孤儿 |
 | 条件断点写错形状 | cdb 不报错、静默变成普通断点；用 `.if (poi(x)>=N) {} .else {gc}`，符号要 `poi()` 取值 |
 | 输出含多字节字符 | 按 UTF-8 增量解码，跨 4 KB 块的中文/emoji 不会变 `�` |
 | 路径含中文或空格 | 可用，`dump` 的落盘路径同样可用 |
@@ -599,6 +601,7 @@ python tests\run_tests.py --filter crash
 python scripts\cdbg.py run   C:\proj\bin\app.exe --bp app!main --on-hit "dv /t /v; gc" --cmd g
 python scripts\cdbg.py crash C:\proj\bin\app.exe --dump C:\temp\crash.dmp
 python scripts\cdbg.py report C:\proj\bin\app.exe --bp app!main --watch "doc->_currentPage" --out report.md
+python scripts\cdbg.py report C:\proj\bin\app.exe --bp app!main --source 3 --cmd "dd /c 4 &counter"
 python scripts\cdbg.py hang  1234 --json
 python scripts\cdbg.py selftest --exe C:\proj\bin\app.exe
 python scripts\cdbg.py cdb -z C:\temp\crash.dmp -c "kn 20; q"
@@ -607,6 +610,7 @@ python scripts\cdbg.py cdb -z C:\temp\crash.dmp -c "kn 20; q"
 - `--on-hit` 里的命令串由脚本负责加引号：**不用写 `\"`**，这正是它取代手拼命令行的原因。
 - 默认 cdb：skill 根目录的 `cdb-x64\cdb.exe` → Windows Kits → PATH；`--cdb` 或 `CDBG_CDB` 覆盖。
 - 默认符号路径只有 exe 所在目录（不访问网络，离线不卡）；`--sym` 追加，`--sym-server URL` 显式开符号服务器。
+- `report` 还能带现场：`--source N` 附当前行前后 N 行源码；`--cmd "dd …"` 收集前后跑任意命令并把输出写进报告；`--bp-pass N` 跳过前 N 次命中。
 - DLL 的源码行断点要先 `--reload demo.dll`（详见「进 DLL 里调试」）。
 - `run` 自动 `.reload /f <exe>`（源码行断点开箱可用），`--no-reload` 可关。
 - 默认加 `-hd`（不用调试堆，见下一节）；`--debug-heap` 关掉，保留调试堆检测。
@@ -623,12 +627,12 @@ python scripts\cdbg.py cdb -z C:\temp\crash.dmp -c "kn 20; q"
   "sym": ["C:/proj/bin"],
   "timeout_s": 60,
   "stops": [
-    { "bp": "app!LoadConfig", "exprs": ["this", "@$tid", "kn 3"], "hits": 1, "continue": false }
+    { "bp": "app!LoadConfig", "exprs": ["this", "@$tid"], "cmds": ["kn 3"], "hits": 1, "continue": false }
   ]
 }
 ```
 
-`stops` 里每一项都是一个断点：`exprs` 是停住后要收集的命令（原样交给 cdb），`hits` 收几次，`continue` 为 true 时收完继续跑。结果：
+`stops` 里每一项都是一个断点：`exprs` 是表达式（工具自动套 `??`，裸 `g_sink` 也能用；以 `?`/`!`/`.` 开头的原样发），`cmds` 是原样命令（`kn 3`、`dt Foo` 这类），`hits` 收几次，`continue` 为 true 时收完继续跑。结果：
 
 ```json
 { "stops": [ { "bp": "app!LoadConfig", "hits": [ { "values": { "this": "...", "@$tid": "..." } } ] } ] }

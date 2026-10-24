@@ -337,6 +337,43 @@ def _cell(text):
     return str(text).replace("|", "\\|")
 
 
+def read_source(doc, context=3, max_lines=40):
+    """按当前帧的 file:line 读磁盘，给出一段带行号的源码。"""
+    frame = None
+    for f in (doc.get("stack") or []):
+        if f.get("file") and f.get("line"):
+            frame = f
+            break
+    if not frame:
+        return None
+    path, line = frame["file"], int(frame["line"])
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except OSError as exc:
+        return {"file": path, "line": line, "error": str(exc)}
+    start = max(1, line - context)
+    end = min(len(lines), line + context)
+    if end - start + 1 > max_lines:
+        end = start + max_lines - 1
+    return {"file": path, "line": line,
+            "lines": [[n, lines[n - 1]] for n in range(start, end + 1)]}
+
+
+def render_source(doc, markdown=False):
+    src = doc.get("source")
+    if not src:
+        return []
+    head = "源码 %s:%d" % (src["file"].replace("\\", "/"), src["line"])
+    if src.get("error"):
+        return ["", head, "  读不到：%s" % src["error"]]
+    out = ["", head]
+    for n, text in src["lines"]:
+        mark = ">" if n == src["line"] else " "
+        out.append("  %s%4d | %s" % (mark, n, text))
+    return out
+
+
 def render_markdown(doc, title="调试报告"):
     out = ["## %s" % title, ""]
 
@@ -425,6 +462,21 @@ def render_markdown(doc, title="调试报告"):
     if doc.get("registers"):
         out += ["### 寄存器", "```", doc["registers"].strip(), "```", ""]
 
+    src = doc.get("source")
+    if src:
+        out.append("### 源码 %s:%d" % (src["file"].replace("\\", "/"), src["line"]))
+        if src.get("error"):
+            out += ["读不到：%s" % src["error"], ""]
+        else:
+            out += ["```"]
+            for n, text in src["lines"]:
+                out.append("%s%4d | %s" % (">" if n == src["line"] else " ", n, text))
+            out += ["```", ""]
+
+    for item in (doc.get("extra") or []):
+        out += ["### 命令 `%s`" % item["cmd"], "```",
+                (item.get("out") or "").strip(), "```", ""]
+
     return "\n".join(out).rstrip() + "\n"
 
 
@@ -501,6 +553,19 @@ def render_text(doc, title="调试报告"):
 
     if doc.get("registers"):
         out += ["", "寄存器", doc["registers"].strip()]
+
+    src = doc.get("source")
+    if src:
+        out += ["", "源码 %s:%d" % (src["file"].replace("\\", "/"), src["line"])]
+        if src.get("error"):
+            out.append("  读不到：%s" % src["error"])
+        else:
+            for n, text in src["lines"]:
+                out.append("  %s%4d | %s" % (">" if n == src["line"] else " ", n, text))
+
+    for item in (doc.get("extra") or []):
+        out += ["", "命令 %s" % item["cmd"]]
+        out += ["  " + line for line in (item.get("out") or "").strip().splitlines()]
 
     return "\n".join(out).rstrip() + "\n"
 

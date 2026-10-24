@@ -6,6 +6,7 @@
   - 默认 -hd（不用调试堆）：Qt 这类程序启动快 3 倍以上，见 SKILL.md。
 """
 
+import atexit
 import codecs
 import os
 import re
@@ -155,20 +156,114 @@ def replay_argv(opts, dump, commands=None):
     return argv
 
 
+_LIVE_CHILDREN = set()
+_JOB_HANDLE = None
+
+
+def _kill_tree(pid):
+    """连子树一起杀：cdb 死了目标进程不能留。"""
+    try:
+        subprocess.call(["taskkill", "/T", "/F", "/PID", str(pid)],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def _ensure_job():
+    """父进程一死就回收整棵调试树（KILL_ON_JOB_CLOSE）。"""
+    global _JOB_HANDLE
+    if os.name != "nt":
+        return None
+    if _JOB_HANDLE is None:
+        import ctypes
+
+        class IO_COUNTERS(ctypes.Structure):
+            _fields_ = [("ReadOperationCount", ctypes.c_ulonglong),
+                        ("WriteOperationCount", ctypes.c_ulonglong),
+                        ("OtherOperationCount", ctypes.c_ulonglong),
+                        ("ReadTransferCount", ctypes.c_ulonglong),
+                        ("WriteTransferCount", ctypes.c_ulonglong),
+                        ("OtherTransferCount", ctypes.c_ulonglong)]
+
+        class BASIC_LIMITS(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64),
+                        ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", ctypes.c_uint32),
+                        ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t),
+                        ("ActiveProcessLimit", ctypes.c_uint32),
+                        ("Affinity", ctypes.c_size_t),
+                        ("PriorityClass", ctypes.c_uint32),
+                        ("SchedulingClass", ctypes.c_uint32)]
+
+        class EXT_LIMITS(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", BASIC_LIMITS),
+                        ("IoInfo", IO_COUNTERS),
+                        ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        k32 = ctypes.windll.kernel32
+        handle = k32.CreateJobObjectW(None, None)
+        if not handle:
+            return None
+        info = EXT_LIMITS()
+        info.BasicLimitInformation.LimitFlags = 0x2000   # KILL_ON_JOB_CLOSE
+        k32.SetInformationJobObject(handle, 9, ctypes.byref(info),
+                                    ctypes.sizeof(info))
+        _JOB_HANDLE = handle
+    return _JOB_HANDLE
+
+
+def _track(proc):
+    _LIVE_CHILDREN.add(proc.pid)
+    job = _ensure_job()
+    if job:
+        import ctypes
+        try:
+            ctypes.windll.kernel32.AssignProcessToJobObject(
+                job, int(proc._handle))
+        except Exception:
+            pass
+
+
+def _untrack(proc):
+    _LIVE_CHILDREN.discard(proc.pid)
+
+
+def _cleanup_children():
+    for pid in list(_LIVE_CHILDREN):
+        _kill_tree(pid)
+    _LIVE_CHILDREN.clear()
+
+
+atexit.register(_cleanup_children)
+
+
 def run(argv, workdir=None, timeout=120, env=None):
     """跑一次 cdb，返回 (exit_code, output, timed_out)。"""
-    proc = subprocess.Popen(
-        argv, cwd=workdir, env=env or child_env(),
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        encoding="utf-8", errors="replace",
-    )
+    try:
+        proc = subprocess.Popen(
+            argv, cwd=workdir, env=env or child_env(),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            encoding="utf-8", errors="replace",
+        )
+    except OSError as exc:
+        return 2, "cdbg: 启动 cdb 失败：%s（检查路径长度/权限）\n" % exc, False
+    _track(proc)
     timed_out = False
     try:
         out, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
-        proc.kill()
+        _kill_tree(proc.pid)
         out, _ = proc.communicate()
+    except BaseException:
+        _kill_tree(proc.pid)
+        raise
+    finally:
+        _untrack(proc)
     return proc.returncode, out or "", timed_out
 
 
@@ -184,6 +279,7 @@ class Session(object):
             argv, cwd=workdir, env=env or child_env(),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
+        _track(self.proc)
         self._buf = ""
         self._lock = threading.Condition()
         self._eof = False

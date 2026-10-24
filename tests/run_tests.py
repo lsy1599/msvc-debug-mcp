@@ -12,6 +12,7 @@
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -850,6 +851,162 @@ def t_flag_coverage():
     check(not missing, "这些参数没有测试：%s" % ", ".join(missing))
 
 
+def t_orphan_cleanup():
+    exe = need_probe()
+
+    def count(name):
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq " + name, "/NH"],
+                             capture_output=True, text=True, errors="replace",
+                             timeout=30).stdout
+        return out.lower().count(name.lower())
+
+    before = count("cdb.exe") + count("probe.exe")
+    proc = subprocess.Popen([sys.executable, str(SKILL / "scripts/cdbg.py"),
+                             "run", str(exe), "--app", "sleep",
+                             "--app", "30", "--cmd", "g"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    time.sleep(2.0)
+    proc.kill()
+    proc.wait(timeout=10)
+    time.sleep(2.5)
+    after = count("cdb.exe") + count("probe.exe")
+    check(after <= before, "留下 %d 个孤儿进程" % (after - before))
+
+
+def t_parser_fuzz():
+    sys.path.insert(0, str(SKILL / "scripts"))
+    import random
+    import string
+    from cdbkit import report
+    pool = ["", chr(0), "00 ", "0:000>", "x" * 500, "中文 \n ",
+            "00 00000000`00000000 00000000`00000000"]
+    for _ in range(300):
+        pool.append("".join(random.choice(string.printable)
+                            for _ in range(random.randint(0, 120))))
+    errors = 0
+    for text in pool:
+        for fn in (report.parse_frames, report.parse_locals, report.parse_threads,
+                   report.parse_modules, report.parse_exception):
+            try:
+                fn(text)
+            except Exception:
+                errors += 1
+    check(errors == 0, "%d 次解析抛异常" % errors)
+
+
+def t_perf_guard():
+    exe = need_probe()
+    start = time.time()
+    run_cdbg(["run", str(exe), "--app", "exit", "--cmd", "g"], timeout=60)
+    run_cost = time.time() - start
+    start = time.time()
+    run_cdbg(["report", str(exe), "--app", "unicode", "--bp", "probe!anchor",
+              "--format", "text"], timeout=60)
+    report_cost = time.time() - start
+    check(run_cost < 5, "run 太慢：%.2fs" % run_cost)
+    check(report_cost < 8, "report 太慢：%.2fs" % report_cost)
+
+
+def t_probe_expr_sugar():
+    exe = need_probe()
+    job = _job({"exe": str(exe), "args": ["write-g"],
+                "stops": [{"bp": "probe!anchor", "exprs": ["g_sink", "? @$tid"],
+                           "cmds": ["?? g_sink + 1"]}]})
+    rc, out, err = run_cdbg(["probe", str(job)], timeout=120)
+    doc = json.loads(out)
+    values = doc["stops"][0]["hits"][0]["values"]
+    check("0n15" in values.get("g_sink", ""), values.get("g_sink"))
+    check("Evaluate expression" in values.get("? @$tid", ""), values.get("? @$tid"))
+    check(any("0n16" in str(v) for k, v in values.items() if k.startswith("??")),
+          "cmds 没执行：%s" % list(values))
+
+
+def t_source_context():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["report", str(exe), "--app", "unicode",
+                             "--bp", "probe!anchor", "--source", "2",
+                             "--format", "json"], timeout=120)
+    doc = json.loads(out)
+    src = doc.get("source") or {}
+    check(src.get("line") == 26, "源码行号不对：%s" % src.get("line"))
+    texts = " ".join(text for _, text in src.get("lines") or [])
+    check("anchor" in texts, "源码内容不对")
+
+
+def t_bp_pass():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["run", str(exe), "--app", "write-g",
+                             "--bp", "probe!bump", "--bp-pass", "3",
+                             "--cmd", "g", "--cmd", "?? g_sink"], timeout=120)
+    check("0n3" in out, out[-300:])
+
+
+def t_extra_cmd():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["report", str(exe), "--app", "write-g",
+                             "--bp", "probe!anchor",
+                             "--cmd", "dd /c 2 &g_sink", "--format", "json"],
+                            timeout=120)
+    doc = json.loads(out)
+    extra = doc.get("extra") or []
+    check(extra, "附加命令没执行")
+    check(re.search(r"[0-9a-f]{8}", extra[0]["out"] or ""), extra[0]["out"][:200])
+
+
+def t_symserver_env():
+    sys.path.insert(0, str(SKILL / "scripts"))
+    from cdbkit import core
+    opts = core.Options(sym_server="https://example.invalid/symbols")
+    path = opts.env().get("_NT_SYMBOL_PATH", "")
+    check("srv*" in path and "example.invalid" in path, path)
+    check(core.child_env(sym="C:\\sym")["_NT_SYMBOL_PATH"] == "C:\\sym",
+          "字符串 sym 又被按字符拆了")
+
+
+def t_long_path_graceful():
+    exe = need_probe()
+    root = Path(BUILD / ("lp_" + "x" * 90))
+    deep = root / ("y" * 90) / ("z" * 40)
+    try:
+        deep.mkdir(parents=True, exist_ok=True)
+        for suffix in (".exe", ".pdb"):
+            shutil.copy(str(exe.with_suffix(suffix)), str(deep / ("probe" + suffix)))
+    except OSError as exc:
+        raise Skip("长路径建不出来：%s" % exc)
+    target = deep / "probe.exe"
+    if len(str(target)) < 270:
+        raise Skip("路径不够长（%d）" % len(str(target)))
+    rc, out, err = run_cdbg(["run", str(target), "--app", "exit", "--cmd", "g",
+                             "--timeout", "30"], timeout=90)
+    check("Traceback" not in err, err[-300:])
+    check("路径过长" in err, err[-300:])
+
+
+def t_special_path():
+    exe = need_probe()
+    odd = BUILD / "a&b%c^d (x)"
+    try:
+        odd.mkdir(parents=True, exist_ok=True)
+        for suffix in (".exe", ".pdb"):
+            shutil.copy(str(exe.with_suffix(suffix)), str(odd / ("probe" + suffix)))
+    except OSError as exc:
+        raise Skip("特殊字符目录建不出来：%s" % exc)
+    rc, out, err = run_cdbg(["run", str(odd / "probe.exe"), "--app", "exit",
+                             "--cmd", "g", "--timeout", "30"], timeout=90)
+    check("Traceback" not in err, err[-300:])
+    check("0:000>" in out, out[-300:])
+
+
+def t_break_on_start():
+    exe = need_probe()
+    rc, out, err = run_cdbg(["run", str(exe), "--app", "exit",
+                             "--break-on-start", "--cmd", "g",
+                             "--timeout", "30"], timeout=90)
+    check("Traceback" not in err, err[-300:])
+    check(rc == 0, "rc=%s" % rc)
+
+
 TESTS = [
     ("A", t_exit_clean), ("A", t_bad_exe), ("A", t_session_bad_exe),
     ("A", t_crash_av), ("A", t_crash_throw), ("A", t_crash_abort),
@@ -880,6 +1037,10 @@ TESTS = [
     ("H", t_log_and_record), ("H", t_replay_json), ("H", t_hang_state),
     ("H", t_symbols_symchk),
     ("I", t_flag_smoke), ("I", t_flag_coverage),
+    ("J", t_orphan_cleanup), ("J", t_parser_fuzz), ("J", t_perf_guard),
+    ("K", t_probe_expr_sugar), ("K", t_source_context), ("K", t_bp_pass),
+    ("K", t_extra_cmd), ("K", t_symserver_env),
+    ("L", t_long_path_graceful), ("L", t_special_path), ("L", t_break_on_start),
 ]
 
 

@@ -24,11 +24,32 @@ import os
 from . import core
 
 
+def _looks_bad(text):
+    """cdb 的表达式错误只有这几种形状，用来决定要不要退回原样命令。"""
+    head = (text or "").lstrip()
+    return (head.startswith(("^", "Couldn't", "No symbol", "Bad ", "syntax"))
+            or " error in '" in head
+            or "\n error in '" in head)
+
+
+def _eval_one(session, expr):
+    """先当表达式求值；不像表达式就直接当命令发（兼容 dt/x 这类）。"""
+    text = expr.strip()
+    if not text:
+        return "<empty>"
+    if text.startswith(("?", "!", ".", "~", "|")):
+        return session.send(text)
+    out = session.send("?? " + text)
+    if _looks_bad(out):
+        out = session.send(text)
+    return out
+
+
 def _collect(session, exprs):
     values = {}
     for expr in exprs:
         try:
-            values[expr] = session.send(expr)
+            values[expr] = _eval_one(session, expr)
         except Exception as exc:          # 单条表达式失败不影响其余
             values[expr] = "<error: %s>" % exc
     return values
@@ -79,6 +100,8 @@ def run_job(job, cdb=None):
                     entry["last_output"] = out[-2000:]
                     break
                 hit = {"values": _collect(session, stop.get("exprs", []))}
+                for cmd in (stop.get("cmds") or []):
+                    hit["values"][cmd] = _eval_one(session, cmd)
                 if stop.get("capture_raw"):
                     hit["raw"] = session.send("kn 12")
                 entry["hits"].append(hit)
