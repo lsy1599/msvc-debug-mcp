@@ -7,7 +7,7 @@ description: 用 cdb 调试 MSVC 构建的 Windows exe/dll，无需 Visual Studi
 
 先确认 MCP 工具是否可用（`debug_launch`、`debug_inspect` 等）。有 MCP 就走常驻会话，不要反复启动 CLI。没有 MCP 时，再用 `scripts/cdbg.py`。
 
-命令表、容器读法、异常码见 [reference.md](reference.md)。MCP 注册方式见 [README.md](README.md)。
+命令表、容器读法、异常码见 [reference.md](reference.md)。MCP 注册方式见 [README.md](README.md)，路径用 `<skill根目录>`，不要写死本机用户目录。
 
 ## 你需要什么
 

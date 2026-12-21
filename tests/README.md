@@ -17,7 +17,7 @@ python tests\run_tests.py --no-build :: 复用上次编译的 probe.exe
 | 依赖 | 用途 | 缺失时 |
 |---|---|---|
 | MSVC（VS 2017+ / v141 及以上，带 x64 工具链） | 编译 `probe.cpp` | 相关项 `SKIP` |
-| `CDBG_DESIGNER_BIN` 指向的 `LabelDesigner.exe`（未设时尝试本机默认路径） | GUI 场景 | `gui_*` 项 `SKIP` |
+| `CDBG_DESIGNER_BIN` 指向的 `LabelDesigner.exe`（也可用 `CDBG_DESIGNER_ROOT`） | GUI 场景 | `gui_*` 项 `SKIP` |
 | `DocumentOpenTest.exe` + `Framework.dll` 源码 | DLL 里的源码行断点 | `dll_line_bp` 项 `SKIP` |
 
 探针第一次跑会编译到 `tests/build/`，之后复用。
