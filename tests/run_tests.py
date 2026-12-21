@@ -26,20 +26,17 @@ CDBG = [sys.executable, str(SKILL / "scripts" / "cdbg.py")]
 BUILD = HERE / "build"
 PROBE = BUILD / "probe.exe"
 
-_DESIGNER_ROOT = Path(os.environ.get(
-    "CDBG_DESIGNER_ROOT", r"C:\workspace\cpp\Designer"))
-DESIGNER_BIN = Path(os.environ.get(
-    "CDBG_DESIGNER_BIN", str(_DESIGNER_ROOT / "build" / "bin" / "DEBUG")))
-LABEL = DESIGNER_BIN / "LabelDesigner.exe"
-DOC_OPEN = DESIGNER_BIN / "DocumentOpenTest.exe"
-FRAMEWORK_SRC = Path(os.environ.get(
-    "CDBG_FRAMEWORK_SRC",
-    str(_DESIGNER_ROOT / "Libs" / "Framework" / "document" / "DocumentManager.cpp")))
-LABEL_SRC = Path(os.environ.get(
-    "CDBG_LABEL_SRC", str(_DESIGNER_ROOT / "LabelDesigner" / "main.cpp")))
-DOC_OPEN_SRC = Path(os.environ.get(
-    "CDBG_DOC_OPEN_SRC",
-    str(_DESIGNER_ROOT / "Tests" / "DocumentOpenTest.cpp")))
+def _env_path(name):
+    raw = (os.environ.get(name) or "").strip()
+    return Path(raw) if raw else None
+
+
+GUI_EXE = _env_path("CDBG_GUI_EXE")
+DLL_EXE = _env_path("CDBG_DLL_EXE")
+DLL_MODULE = (os.environ.get("CDBG_DLL_MODULE") or "").strip()
+DLL_SRC = _env_path("CDBG_DLL_SRC")
+DLL_LINE = (os.environ.get("CDBG_DLL_LINE") or "").strip()
+PROBE_SRC = HERE / "probe.cpp"
 
 
 class Skip(Exception):
@@ -268,18 +265,18 @@ def t_app_args():
 
 
 def t_gui_run():
-    if not LABEL.exists():
-        raise Skip("没有 LabelDesigner.exe")
-    rc, out, err = run_cdbg(["run", str(LABEL), "--bp",
-                             "`%s:39`" % LABEL_SRC,
-                             "--cmd", "g", "--timeout", "90"], timeout=180)
-    check("Breakpoint 0 hit" in out, out[-400:])
+    if not GUI_EXE or not GUI_EXE.exists():
+        raise Skip("未设置 CDBG_GUI_EXE")
+    rc, out, err = run_cdbg(["run", str(GUI_EXE), "--break-on-start",
+                             "--cmd", "g", "--timeout", "20"], timeout=90)
+    check("Traceback" not in err, err[-300:])
+    check("0:000>" in out or "Breakpoint" in out, out[-400:])
 
 
 def t_gui_attach_hang():
-    if not LABEL.exists():
-        raise Skip("没有 LabelDesigner.exe")
-    proc = subprocess.Popen([str(LABEL)], cwd=str(DESIGNER_BIN))
+    if not GUI_EXE or not GUI_EXE.exists():
+        raise Skip("未设置 CDBG_GUI_EXE")
+    proc = subprocess.Popen([str(GUI_EXE)], cwd=str(GUI_EXE.parent))
     try:
         time.sleep(4)
         rc, out, err = run_cdbg(["attach", str(proc.pid)], timeout=90)
@@ -294,12 +291,13 @@ def t_gui_attach_hang():
 
 
 def t_dll_line_bp():
-    if not DOC_OPEN.exists() or not FRAMEWORK_SRC.exists():
-        raise Skip("没有 DocumentOpenTest/Framework 源码")
-    bp = "`%s:100`" % FRAMEWORK_SRC
-    rc, out, err = run_cdbg(["run", str(DOC_OPEN), "--reload", "Framework.dll",
+    if (not DLL_EXE or not DLL_EXE.exists() or not DLL_MODULE
+            or not DLL_SRC or not DLL_SRC.exists() or not DLL_LINE):
+        raise Skip("未设置 CDBG_DLL_EXE / CDBG_DLL_MODULE / CDBG_DLL_SRC / CDBG_DLL_LINE")
+    bp = "`%s:%s`" % (DLL_SRC, DLL_LINE)
+    rc, out, err = run_cdbg(["run", str(DLL_EXE), "--reload", DLL_MODULE,
                              "--bp", bp, "--cmd", "g", "--timeout", "90"], timeout=180)
-    check("Breakpoint 0 hit" in out and "DocumentManager.cpp" in out, out[-500:])
+    check("Breakpoint 0 hit" in out and DLL_SRC.name in out, out[-500:])
 
 
 def t_no_pdb():
@@ -507,16 +505,15 @@ def t_report_frame():
 
 
 def t_report_thread():
-    if not DOC_OPEN.exists():
-        raise Skip("没有 DocumentOpenTest.exe")
-    rc, out, err = run_cdbg(["report", str(DOC_OPEN), "--bp",
-                             "`%s:183`" % DOC_OPEN_SRC,
-                             "--thread", "3", "--format", "json"], timeout=180)
+    exe = need_probe()
+    rc, out, err = run_cdbg(["report", str(exe), "--app", "write-g",
+                             "--bp", "probe!bump",
+                             "--thread", "0", "--format", "json"], timeout=180)
     doc = json.loads(out)
     stack = doc.get("stack") or []
     check(stack, "选线程后栈为空")
-    check("testOpenFileShowsEntitiesInView" not in stack[0]["text"],
-          "还是主线程的栈：%s" % stack[0]["text"])
+    check("bump" in (stack[0].get("text") or ""),
+          "主线程栈不对：%s" % stack[0])
 
 
 def t_ba_run():
@@ -649,11 +646,10 @@ def t_utf8_chunk():
 
 
 def t_deferred_warning():
-    if not DOC_OPEN.exists():
-        raise Skip("没有 DocumentOpenTest.exe")
-    rc, out, err = run_cdbg(["run", str(DOC_OPEN), "--bp",
-                             "`%s:100`" % FRAMEWORK_SRC,
-                             "--cmd", "g", "--timeout", "60"], timeout=120)
+    exe = need_probe()
+    rc, out, err = run_cdbg(["run", str(exe), "--app", "exit", "--no-reload",
+                             "--bp", "`%s:50`" % PROBE_SRC,
+                             "--cmd", "g", "--timeout", "30"], timeout=90)
     check("deferred 的" in err, "没提示 deferred 断点")
 
 
@@ -793,11 +789,11 @@ def t_symbols_symchk():
 
 
 def t_sxe_modload():
-    if not DOC_OPEN.exists():
-        raise Skip("没有 DocumentOpenTest.exe")
-    rc, out, err = run_cdbg(["run", str(DOC_OPEN), "--sxe", "ld:Framework.dll",
+    if not DLL_EXE or not DLL_EXE.exists() or not DLL_MODULE:
+        raise Skip("未设置 CDBG_DLL_EXE / CDBG_DLL_MODULE")
+    rc, out, err = run_cdbg(["run", str(DLL_EXE), "--sxe", "ld:%s" % DLL_MODULE,
                              "--cmd", "g", "--timeout", "60"], timeout=120)
-    check("ModLoad" in out and "Framework.dll" in out, out[-400:])
+    check("ModLoad" in out and DLL_MODULE in out, out[-400:])
 
 
 def t_log_and_record():

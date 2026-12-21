@@ -2,14 +2,14 @@
 
 任务格式：
 {
-  "exe": "build/bin/DEBUG/LabelDesigner.exe",
-  "sym": ["build/bin/DEBUG"],
-  "args": ["-functions"],
+  "exe": "bin/app.exe",
+  "sym": ["bin"],
+  "args": [],
   "debug_heap": false,
   "timeout_s": 60,
-  "reload": ["Framework.dll"],
+  "reload": ["demo.dll"],
   "stops": [
-    {"bp": "LabelDesigner!LabelDesigner::closeEvent",
+    {"bp": "app!main",
      "exprs": ["this", "@$tid", "?? this"],
      "hits": 1, "continue": false}
   ]

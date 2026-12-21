@@ -3,7 +3,7 @@
 设计要点：
   - 交给 cdb 的永远是 argv 列表，从不拼 shell 字符串。
   - 断点命令串由 quote_cmd() 统一加引号，调用方不用写 \\"。
-  - 默认 -hd（不用调试堆）：Qt 这类程序启动快 3 倍以上，见 SKILL.md。
+  - 默认 -hd（不用调试堆）：分配多的程序启动会快很多，见 SKILL.md。
 """
 
 import atexit

@@ -164,15 +164,9 @@ dx trip
 dx -r2 up
 ```
 
-### Qt：没有 natvis，用 `d->` 手读
+### 没有 natvis 的容器
 
-```
-?? entities.d->end - entities.d->begin
-?? entities.d->array[0]
-dx -r1 *(GraphicsEntity*)entities.d->array[0]
-```
-
-`QString` 用 `du`（UTF-16）。
+先看 `size` / `begin` / `end` / `data` 这类字段，再按下标或指针读元素。宽字符串用 `du`。
 
 ## 崩溃与 C++ 异常
 
@@ -183,8 +177,6 @@ sx
 sxe eh
 sxe 0xE06D7363
 ```
-
-Qt 的 `qFatal` / `Q_ASSERT` 走 `abort()`，表现为 `0xC0000409`。
 
 | 码 | 含义 |
 |---|---|
@@ -217,13 +209,13 @@ reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps" /v 
 
 `report` 默认：栈 12 帧、局部变量、Watch、异常、5 个线程、10 个模块。`--full` 放开。`--frame N` / `--thread N` 看调用者或其它线程。`--ba "w4 app!counter"` 看谁改了内存。`--source N` 附源码。`--bp-pass N` 跳过前 N 次命中。`--cmd` 在收集之后执行，输出附在报告里。
 
-Watch 里的 STL 容器会按 natvis 展开，默认 3 层 / 24 行；`--full` 为 5 层 / 200 行。Qt 容器不展开，用 `--watch "entities.d->end - entities.d->begin"`。
+Watch 里的 STL 容器会按 natvis 展开，默认 3 层 / 24 行；`--full` 为 5 层 / 200 行。没有 natvis 的容器先看个数，再按下标读元素。
 
 `step`：`--mode over|into|out` 对应 `p` / `t` / `gu`。内部会发 `l+t` 切到源码级单步。`session` 里手动单步前先敲 `l+t`。
 
 ## 调试堆
 
-cdb 默认给新启动的进程开调试堆，分配变慢。本工具默认 `-hd`。实测 Qt 程序：不带调试器 0.6–0.8 s，`-hd` 约 2.2 s，开调试堆约 7.7 s。`-hd` 不影响已 `attach` 的进程。
+cdb 默认给新启动的进程开调试堆，分配变慢。本工具默认 `-hd`。`-hd` 不影响已 `attach` 的进程。
 
 ## 已知边界
 

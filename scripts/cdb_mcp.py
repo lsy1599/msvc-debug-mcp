@@ -119,7 +119,7 @@ TOOLS = [
           {"expr": {"type": "string"},
            "exprs": {"type": "array", "items": {"type": "string"}}}),
     _tool("debug_inspect",
-          "按 PDB / natvis / Qt 布局展开对象树。支持 depth、max_items、offset 分页。",
+          "按 PDB / natvis 布局展开对象树。支持 depth、max_items、offset 分页。",
           {"expr": {"type": "string"},
            "depth": {"type": "integer"},
            "max_items": {"type": "integer"},

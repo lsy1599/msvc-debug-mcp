@@ -25,7 +25,7 @@ description: 用 cdb 调试 MSVC 构建的 Windows exe/dll，无需 Visual Studi
 | 崩溃 | `debug_launch` → `debug_continue` → `debug_stack` / `debug_locals` | `python scripts/cdbg.py crash app.exe` |
 | 卡死 / 无响应 | `debug_attach` → `debug_threads` | `python scripts/cdbg.py hang <pid>` |
 | 看某函数的变量 | `debug_launch` → `debug_break` → `debug_continue` → `debug_locals` | `python scripts/cdbg.py report app.exe --bp app!func --watch count` |
-| 复杂对象 / 容器 | `debug_inspect` | `report --watch`；Qt 见 reference |
+| 复杂对象 / 容器 | `debug_inspect` | `report --watch` |
 | 附加还在跑的进程 | `debug_attach` | `python scripts/cdbg.py attach <pid>` |
 | 回看 dump | `debug_open_dump` | `python scripts/cdbg.py replay x.dmp` |
 
