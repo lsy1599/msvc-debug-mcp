@@ -78,8 +78,13 @@ def _resolve_cdb(a, opts, exe=None, pid=None, dump=None):
 
     - 显式 --cdb 优先；32 位调试器碰 64 位目标直接报错
     - 默认 x86 目标用 cdb-x86，其余用自带 cdb-x64
+    - ARM64 没有对应调试器，直接拒绝
     """
-    bits = core.target_bits(exe=exe, pid=pid, dump=dump)
+    arch = core.target_arch(exe=exe, pid=pid, dump=dump)
+    if arch == "arm64":
+        _err("ARM64 目标没有对应调试器，本 skill 不支持")
+        return None, False
+    bits = 32 if arch == "x86" else (64 if arch == "x64" else None)
     explicit = getattr(a, "cdb", None)
     if explicit:
         if bits == 64 and core.cdb_bits(explicit) == 32:
@@ -95,6 +100,14 @@ def _resolve_cdb(a, opts, exe=None, pid=None, dump=None):
         else:
             _err("提示：找不到 32 位 cdb，退回 x64 cdb 的 WOW64 模式")
     return bits, True
+
+
+def _quote_cdb_path(path):
+    """cdb 内部命令里的路径：含空格就加引号。"""
+    path = os.path.abspath(path)
+    if any(ch in path for ch in ' \t"'):
+        return '"%s"' % path.replace('"', r'\"')
+    return path
 
 
 def _wow64(opts, bits):
@@ -209,7 +222,7 @@ def cmd_crash(a):
         cmds.append("sxe av")
     cmds += ["g", ".exr -1", "kn 20", "dv /t"]
     if a.dump:
-        cmds.append(".dump /ma %s" % os.path.abspath(a.dump))
+        cmds.append(".dump /ma %s" % _quote_cdb_path(a.dump))
     cmds.append("q")
     argv = core.launch_argv(opts, a.exe, commands=cmds, app_args=a.app)
     code, out, timed = core.run(argv, os.path.dirname(os.path.abspath(a.exe)),
@@ -257,6 +270,12 @@ def cmd_session(a):
             session.send(WOW64_NOISE)
         except Exception:
             pass
+    if not getattr(a, "script", None):
+        for cmd in _reload_cmds(a, a.exe):
+            try:
+                session.send(cmd)
+            except Exception:
+                pass
     sys.stdout.write(banner + "\n")
     sys.stdout.flush()
     record = open(a.record, "w", encoding="utf-8") if a.record else None
@@ -306,10 +325,31 @@ def cmd_session(a):
 
 
 def cmd_probe(a):
-    job = probe.load_job(a.job)
+    try:
+        job = probe.load_job(a.job)
+    except (OSError, ValueError) as exc:
+        _err(str(exc))
+        return 2
     if getattr(a, "sym", None):
         job["sym"] = list(job.get("sym") or []) + list(a.sym)
-    result = probe.run_job(job, cdb=a.cdb)
+    # JSON 已有字段优先；CLI 只补任务文件没写的开关
+    if "timeout_s" not in job and getattr(a, "timeout", None):
+        job["timeout_s"] = a.timeout
+    if "debug_heap" not in job and getattr(a, "debug_heap", False):
+        job["debug_heap"] = True
+    if getattr(a, "reload", None):
+        job["reload"] = list(job.get("reload") or []) + list(a.reload)
+    if "sym_server" not in job and getattr(a, "sym_server", None):
+        job["sym_server"] = a.sym_server
+    if "source_path" not in job and getattr(a, "source_path", None):
+        job["source_path"] = a.source_path
+    if "image_path" not in job and getattr(a, "image_path", None):
+        job["image_path"] = a.image_path
+    try:
+        result = probe.run_job(job, cdb=a.cdb)
+    except ValueError as exc:
+        _err(str(exc))
+        return 2
     text = json.dumps(result, ensure_ascii=False, indent=2)
     if a.out:
         try:
@@ -328,7 +368,13 @@ def cmd_attach(a):
         _err("要么给 pid，要么给 --name")
         return 2
     opts = _with_exe_sym(_opts(a), getattr(a, "exe", None))
-    bits, ok = _resolve_cdb(a, opts, pid=a.pid)
+    pid = a.pid
+    if not pid and getattr(a, "name", None):
+        pid = core.pid_by_name(a.name)
+        if not pid:
+            _err("找不到进程：%s" % a.name)
+            return 2
+    bits, ok = _resolve_cdb(a, opts, pid=pid)
     if not ok:
         return 2
     cmds = _sxe_prefix(a) + list(a.cmd or [])
@@ -355,7 +401,7 @@ def cmd_dump(a):
              "要正确的架构标签就用 cdb-x86（默认会选）")
     kind = "/ma" if a.kind == "full" else "/m"
     out_path = os.path.abspath(a.out)
-    dump_cmd = ".dump %s %s" % (kind, out_path)
+    dump_cmd = ".dump %s %s" % (kind, _quote_cdb_path(out_path))
     if a.pid:
         argv = core.attach_argv(opts, a.pid, [dump_cmd, ".echo DUMP_DONE", "qd"])
         code, out, timed = core.run(argv, None, a.timeout,
@@ -364,6 +410,8 @@ def cmd_dump(a):
     else:
         if not a.exe:
             _err("要么给 exe，要么给 --pid")
+            return 2
+        if not _check_exe(a.exe):
             return 2
         argv = core.launch_argv(opts, a.exe, commands=[dump_cmd, "q"],
                                 app_args=a.app)
@@ -640,7 +688,12 @@ def cmd_step(a):
 
 
 def cmd_symbols(a):
+    if not _check_exe(a.exe):
+        return 2
     opts = _with_exe_sym(_opts(a), getattr(a, "exe", None))
+    bits, ok = _resolve_cdb(a, opts, exe=a.exe)
+    if not ok:
+        return 2
     argv = core.launch_argv(opts, a.exe, commands=["lm", "q"])
     code, out, _ = core.run(argv, os.path.dirname(os.path.abspath(a.exe)),
                             a.timeout, opts.env())
@@ -856,7 +909,7 @@ def raw_passthrough(argv):
         rest = rest[2:]
     cdb = cdb or core.find_cdb()
     _err("%s (raw)" % cdb)
-    return subprocess.call([cdb] + rest)
+    return subprocess.call([cdb] + rest, env=core.child_env())
 
 
 def build_parser():

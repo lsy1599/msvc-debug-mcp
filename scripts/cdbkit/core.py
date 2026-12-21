@@ -2,7 +2,7 @@
 
 设计要点：
   - 交给 cdb 的永远是 argv 列表，从不拼 shell 字符串。
-  - 断点命令串由 unquote_cmd() 统一加引号，调用方不用写 \\"。
+  - 断点命令串由 quote_cmd() 统一加引号，调用方不用写 \\"。
   - 默认 -hd（不用调试堆）：Qt 这类程序启动快 3 倍以上，见 SKILL.md。
 """
 
@@ -110,20 +110,88 @@ def process_image(pid):
         return None
 
 
-def target_bits(exe=None, pid=None, dump=None):
-    """目标位数：32 / 64 / None（判断不了就不猜）。"""
+def target_arch(exe=None, pid=None, dump=None):
+    """目标架构：'x86' / 'x64' / 'arm64' / None（判断不了就不猜）。"""
     if dump:
         m = dump_machine(dump)
-        return 32 if m == 0 else (64 if m in (9, 12) else None)
+        if m == 0:
+            return "x86"
+        if m == 9:
+            return "x64"
+        if m == 12:
+            return "arm64"
+        return None
     path = exe or (process_image(pid) if pid else None)
     if not path:
         return None
     m = pe_machine(path)
     if m == MACHINE_X86:
+        return "x86"
+    if m == MACHINE_X64:
+        return "x64"
+    if m == MACHINE_ARM64:
+        return "arm64"
+    return None
+
+
+def target_bits(exe=None, pid=None, dump=None):
+    """目标位数：32 / 64 / None（判断不了就不猜）。ARM64 返回 None。"""
+    arch = target_arch(exe=exe, pid=pid, dump=dump)
+    if arch == "x86":
         return 32
-    if m in (MACHINE_X64, MACHINE_ARM64):
+    if arch == "x64":
         return 64
     return None
+
+
+def pid_by_name(name):
+    """按映像名找一个 PID；多个同名时取快照里的第一个。找不到返回 None。"""
+    if not name or os.name != "nt":
+        return None
+    want = os.path.basename(str(name)).lower()
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE,
+                                        ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32NextW.argtypes = [wintypes.HANDLE,
+                                       ctypes.POINTER(PROCESSENTRY32W)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+        if not snap or snap == ctypes.c_void_p(-1).value:
+            return None
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            if not k32.Process32FirstW(snap, ctypes.byref(entry)):
+                return None
+            while True:
+                if entry.szExeFile.lower() == want:
+                    return int(entry.th32ProcessID)
+                if not k32.Process32NextW(snap, ctypes.byref(entry)):
+                    return None
+        finally:
+            k32.CloseHandle(snap)
+    except Exception:
+        return None
 
 
 def cdb_bits(path):
@@ -323,14 +391,23 @@ def _ensure_job():
                         ("PeakProcessMemoryUsed", ctypes.c_size_t),
                         ("PeakJobMemoryUsed", ctypes.c_size_t)]
 
-        k32 = ctypes.windll.kernel32
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        k32.SetInformationJobObject.restype = wintypes.BOOL
+        k32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
         handle = k32.CreateJobObjectW(None, None)
         if not handle:
             return None
         info = EXT_LIMITS()
         info.BasicLimitInformation.LimitFlags = 0x2000   # KILL_ON_JOB_CLOSE
-        k32.SetInformationJobObject(handle, 9, ctypes.byref(info),
-                                    ctypes.sizeof(info))
+        if not k32.SetInformationJobObject(handle, 9, ctypes.byref(info),
+                                           ctypes.sizeof(info)):
+            k32.CloseHandle(handle)
+            return None
         _JOB_HANDLE = handle
     return _JOB_HANDLE
 
@@ -340,11 +417,17 @@ def _track(proc):
     job = _ensure_job()
     if job:
         import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
         try:
-            ctypes.windll.kernel32.AssignProcessToJobObject(
-                job, int(proc._handle))
-        except Exception:
-            pass
+            if not k32.AssignProcessToJobObject(job, int(proc._handle)):
+                import sys
+                sys.stderr.write("cdbg: 无法把调试进程加入 Job 对象\n")
+        except Exception as exc:
+            import sys
+            sys.stderr.write("cdbg: Job 对象附加失败：%s\n" % exc)
 
 
 def _untrack(proc):
@@ -511,6 +594,14 @@ class Session(object):
         except subprocess.TimeoutExpired:
             self.proc.kill()
             self.proc.wait(timeout=5)
+        finally:
+            _untrack(self.proc)
+            for stream in (self.proc.stdin, self.proc.stdout):
+                try:
+                    if stream:
+                        stream.close()
+                except Exception:
+                    pass
         return self.proc.returncode
 
 
@@ -523,13 +614,18 @@ def debug_break(pid):
     if os.name != "nt":
         return False
     import ctypes
-    k32 = ctypes.windll.kernel32
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.DebugBreakProcess.restype = wintypes.BOOL
+    k32.DebugBreakProcess.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
     access = 0x0002 | 0x0008 | 0x0020
     handle = k32.OpenProcess(access, False, int(pid))
     if not handle:
         return False
     try:
-        k32.DebugBreakProcess.restype = ctypes.c_bool
         return bool(k32.DebugBreakProcess(handle))
     except Exception:
         return False

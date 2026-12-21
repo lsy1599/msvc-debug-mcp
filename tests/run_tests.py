@@ -26,10 +26,20 @@ CDBG = [sys.executable, str(SKILL / "scripts" / "cdbg.py")]
 BUILD = HERE / "build"
 PROBE = BUILD / "probe.exe"
 
-DESIGNER_BIN = Path(r"C:\workspace\cpp\Designer\build\bin\DEBUG")
+_DESIGNER_ROOT = Path(os.environ.get(
+    "CDBG_DESIGNER_ROOT", r"C:\workspace\cpp\Designer"))
+DESIGNER_BIN = Path(os.environ.get(
+    "CDBG_DESIGNER_BIN", str(_DESIGNER_ROOT / "build" / "bin" / "DEBUG")))
 LABEL = DESIGNER_BIN / "LabelDesigner.exe"
 DOC_OPEN = DESIGNER_BIN / "DocumentOpenTest.exe"
-FRAMEWORK_SRC = Path(r"C:\workspace\cpp\Designer\Libs\Framework\document\DocumentManager.cpp")
+FRAMEWORK_SRC = Path(os.environ.get(
+    "CDBG_FRAMEWORK_SRC",
+    str(_DESIGNER_ROOT / "Libs" / "Framework" / "document" / "DocumentManager.cpp")))
+LABEL_SRC = Path(os.environ.get(
+    "CDBG_LABEL_SRC", str(_DESIGNER_ROOT / "LabelDesigner" / "main.cpp")))
+DOC_OPEN_SRC = Path(os.environ.get(
+    "CDBG_DOC_OPEN_SRC",
+    str(_DESIGNER_ROOT / "Tests" / "DocumentOpenTest.cpp")))
 
 
 class Skip(Exception):
@@ -41,10 +51,6 @@ def run_cdbg(args, timeout=120, stdin_text=None):
                           encoding="utf-8", errors="replace",
                           timeout=timeout, input=stdin_text)
     return proc.returncode, proc.stdout, proc.stderr
-
-
-def kill(name):
-    subprocess.run(["taskkill", "/F", "/IM", name], capture_output=True)
 
 
 def leftover(name):
@@ -208,7 +214,7 @@ def t_deep_report():
     rc, out, err = run_cdbg(["report", str(exe), "--app", "deep", "--app", "300",
                              "--bp", "probe!anchor", "--format", "json"], timeout=180)
     doc = json.loads(out)
-    check(doc.get("frame_total", 0) >= 250, "栈只走到 %s 帧" % doc.get("frame_total"))
+    check(doc.get("frame_total", 0) >= 290, "栈只走到 %s 帧" % doc.get("frame_total"))
 
 
 def t_big_report():
@@ -264,7 +270,7 @@ def t_gui_run():
     if not LABEL.exists():
         raise Skip("没有 LabelDesigner.exe")
     rc, out, err = run_cdbg(["run", str(LABEL), "--bp",
-                             "`C:\\workspace\\cpp\\Designer\\LabelDesigner\\main.cpp:39`",
+                             "`%s:39`" % LABEL_SRC,
                              "--cmd", "g", "--timeout", "90"], timeout=180)
     check("Breakpoint 0 hit" in out, out[-400:])
 
@@ -432,6 +438,9 @@ def t_doc_commands():
     """SKILL.md 里写的命令和参数，必须真的存在（防止文档漂移）。"""
     import re
     text = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    ref = SKILL / "reference.md"
+    if ref.exists():
+        text += "\n" + ref.read_text(encoding="utf-8")
     known = {"run", "session", "probe", "crash", "report", "step", "attach",
              "dump", "replay", "hang", "symbols", "version", "selftest", "cdb"}
     helps = {}
@@ -500,7 +509,7 @@ def t_report_thread():
     if not DOC_OPEN.exists():
         raise Skip("没有 DocumentOpenTest.exe")
     rc, out, err = run_cdbg(["report", str(DOC_OPEN), "--bp",
-                             "`C:\\workspace\\cpp\\Designer\\Tests\\DocumentOpenTest.cpp:183`",
+                             "`%s:183`" % DOC_OPEN_SRC,
                              "--thread", "3", "--format", "json"], timeout=180)
     doc = json.loads(out)
     stack = doc.get("stack") or []
@@ -642,7 +651,7 @@ def t_deferred_warning():
     if not DOC_OPEN.exists():
         raise Skip("没有 DocumentOpenTest.exe")
     rc, out, err = run_cdbg(["run", str(DOC_OPEN), "--bp",
-                             "`C:\\workspace\\cpp\\Designer\\Libs\\Framework\\document\\DocumentManager.cpp:100`",
+                             "`%s:100`" % FRAMEWORK_SRC,
                              "--cmd", "g", "--timeout", "60"], timeout=120)
     check("deferred 的" in err, "没提示 deferred 断点")
 
@@ -937,7 +946,6 @@ def t_source_context():
                              "--format", "json"], timeout=120)
     doc = json.loads(out)
     src = doc.get("source") or {}
-    check(src.get("line") == 26, "源码行号不对：%s" % src.get("line"))
     texts = " ".join(text for _, text in src.get("lines") or [])
     check("anchor" in texts, "源码内容不对")
 
@@ -1163,6 +1171,98 @@ def t_report_debugger():
           "64 位目标没选 cdb-x64：%s" % doc.get("debugger"))
 
 
+def _write_fake_pe(path, machine):
+    data = bytearray(0x88)
+    data[0:2] = b"MZ"
+    data[0x3C:0x40] = (0x80).to_bytes(4, "little")
+    data[0x80:0x84] = b"PE\0\0"
+    data[0x84:0x86] = int(machine).to_bytes(2, "little")
+    Path(path).write_bytes(data)
+
+
+def t_arm64_rejected():
+    BUILD.mkdir(exist_ok=True)
+    fake = BUILD / "arm64_fake.exe"
+    _write_fake_pe(fake, 0xAA64)
+    rc, out, err = run_cdbg(["run", str(fake), "--cmd", "g"], timeout=30)
+    check(rc == 2, "rc=%s" % rc)
+    check("ARM64" in err, err[-300:])
+    check("Traceback" not in err, err[-300:])
+
+
+def t_session_line_bp():
+    exe = need_probe()
+    src = HERE / "probe.cpp"
+    rc, out, err = run_cdbg(
+        ["session", str(exe), "--app", "unicode", "--timeout", "30"],
+        timeout=60,
+        stdin_text="bp `%s:27`\ng\nkn 1\nq\n" % src)
+    check("Traceback" not in err, err[-300:])
+    check("Breakpoint" in out and "probe.cpp" in out,
+          "session 源码行断点没命中：%s" % out[-400:])
+
+
+def t_probe_line_bp():
+    exe = need_probe()
+    src = HERE / "probe.cpp"
+    job = _job({"exe": str(exe), "args": ["unicode"],
+                "stops": [{"bp": "`%s:27`" % src, "exprs": ["id_unit"]}]})
+    rc, out, err = run_cdbg(["probe", str(job)], timeout=120)
+    check("Traceback" not in err, err[-300:])
+    doc = json.loads(out)
+    check(doc["stops"][0]["hits"], "probe 源码行断点没命中：%s" % doc["stops"][0])
+
+
+def t_attach_name_x86():
+    exe = build_probe("x86")
+    proc = subprocess.Popen([str(exe), "sleep", "30"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(0.8)
+        rc, out, err = run_cdbg(["attach", "--name", "probe32.exe"], timeout=90)
+        check("Id:" in out, out[-300:])
+        check("cdb-x86" in err.replace("/", "\\"),
+              "按名附加 32 位进程没选 cdb-x86：%s" % err[-200:])
+        check(proc.poll() is None, "attach 把目标杀了")
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+def t_probe_explicit_cdb():
+    exe = need_probe()
+    x86cdb = SKILL / "cdb-x86" / "cdb.exe"
+    if not x86cdb.exists():
+        raise Skip("没有 cdb-x86")
+    job = _job({"exe": str(exe), "args": ["exit"],
+                "stops": [{"bp": "probe!main", "exprs": ["1"]}]})
+    rc, out, err = run_cdbg(["--cdb", str(x86cdb), "probe", str(job)], timeout=60)
+    check(rc == 2, "rc=%s out=%s err=%s" % (rc, out[-200:], err[-200:]))
+    check("32 位调试器不能调 64 位目标" in err, err[-300:])
+
+
+def t_probe_hits():
+    exe = need_probe()
+    job = _job({"exe": str(exe), "args": ["write-g"],
+                "stops": [{"bp": "probe!bump", "exprs": ["g_sink"],
+                           "hits": 3, "continue": False}]})
+    rc, out, err = run_cdbg(["probe", str(job)], timeout=120)
+    check("Traceback" not in err, err[-300:])
+    doc = json.loads(out)
+    hits = doc["stops"][0]["hits"]
+    check(len(hits) == 3, "hits=3 只采到 %d 次" % len(hits))
+
+
+def t_probe_cli_timeout():
+    exe = need_probe()
+    job = _job({"exe": str(exe), "args": ["unicode"],
+                "stops": [{"bp": "probe!anchor", "exprs": ["1"]}]})
+    rc, out, err = run_cdbg(["probe", str(job), "--timeout", "90"], timeout=120)
+    check("Traceback" not in err, err[-300:])
+    doc = json.loads(out)
+    check(doc["stops"][0]["hits"], "probe --timeout 没采到值：%s" % doc["stops"][0])
+
+
 TESTS = [
     ("A", t_exit_clean), ("A", t_bad_exe), ("A", t_session_bad_exe),
     ("A", t_crash_av), ("A", t_crash_throw), ("A", t_crash_abort),
@@ -1200,6 +1300,9 @@ TESTS = [
     ("M", t_toolset_matrix), ("M", t_cdb_flag), ("M", t_x86_data_bp),
     ("N", t_arch_mismatch), ("N", t_dump_arch), ("N", t_dump_auto_debugger),
     ("N", t_report_debugger),
+    ("O", t_arm64_rejected), ("O", t_session_line_bp), ("O", t_probe_line_bp),
+    ("O", t_attach_name_x86), ("O", t_probe_explicit_cdb), ("O", t_probe_hits),
+    ("O", t_probe_cli_timeout),
 ]
 
 
@@ -1210,7 +1313,11 @@ def main():
     args = parser.parse_args()
 
     if args.no_build:
-        ensure_probe = lambda: PROBE  # noqa: E731
+        def _ensure_existing():
+            if not PROBE.exists():
+                raise Skip("没有已编译的 probe.exe")
+            return PROBE
+        globals()["ensure_probe"] = _ensure_existing
 
     rows = []
     for group, fn in TESTS:

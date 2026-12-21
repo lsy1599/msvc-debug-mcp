@@ -7,6 +7,7 @@
   "args": ["-functions"],
   "debug_heap": false,
   "timeout_s": 60,
+  "reload": ["Framework.dll"],
   "stops": [
     {"bp": "LabelDesigner!LabelDesigner::closeEvent",
      "exprs": ["this", "@$tid", "?? this"],
@@ -63,23 +64,46 @@ def run_job(job, cdb=None):
     if not os.path.isfile(exe):
         raise ValueError("找不到 exe: %s" % exe)
 
+    arch = core.target_arch(exe=exe)
+    if arch == "arm64":
+        raise ValueError("ARM64 目标没有对应调试器，本 skill 不支持")
+
+    explicit = cdb or job.get("cdb")
     opts = core.Options(
-        cdb=cdb or job.get("cdb"),
+        cdb=explicit,
         sym=job.get("sym") or [os.path.dirname(exe)],
         debug_heap=bool(job.get("debug_heap", False)),
+        source_path=job.get("source_path"),
+        image_path=job.get("image_path"),
+        sym_server=job.get("sym_server"),
     )
-    opts.cdb = core.cdb_for_bits(core.target_bits(exe=exe), opts.cdb)
-    wow64 = (core.target_bits(exe=exe) == 32 and core.cdb_bits(opts.cdb) == 64)
+    bits = 32 if arch == "x86" else (64 if arch == "x64" else None)
+    if explicit:
+        if bits == 64 and core.cdb_bits(explicit) == 32:
+            raise ValueError("32 位调试器不能调 64 位目标：%s" % explicit)
+        opts.cdb = explicit
+    else:
+        opts.cdb = core.cdb_for_bits(bits, opts.cdb)
+    wow64 = (bits == 32 and core.cdb_bits(opts.cdb) == 64)
     argv = core.launch_argv(opts, exe, app_args=job.get("args"))
     timeout = float(job.get("timeout_s", 60))
     session = core.Session(argv, workdir=os.path.dirname(exe),
-                           env=core.child_env(opts.debug_heap), timeout=timeout)
-    result = {"exe": exe, "stops": []}
+                           env=opts.env(), timeout=timeout)
+    result = {"exe": exe, "debugger": opts.cdb, "stops": []}
     try:
         session.sync()
         if wow64:
             try:
                 session.send("sxd 4000001f")   # WOW64 模式下的首次断点
+            except Exception:
+                pass
+        reload_mods = [os.path.basename(exe)]
+        for mod in (job.get("reload") or []):
+            if mod and mod not in reload_mods:
+                reload_mods.append(mod)
+        for mod in reload_mods:
+            try:
+                session.send(".reload /f %s" % mod)
             except Exception:
                 pass
         for stop in job.get("stops", []):
@@ -94,9 +118,9 @@ def run_job(job, cdb=None):
             except Exception as exc:
                 entry["error"] = "设置断点失败: %s" % exc
                 continue
-            wants = int(stop.get("hits", 1))
+            wants = max(1, int(stop.get("hits", 1)))
             keep_going = bool(stop.get("continue", False))
-            for _ in range(max(1, wants)):
+            for _ in range(wants):
                 try:
                     out = session.send("g")
                 except Exception as exc:
@@ -112,8 +136,11 @@ def run_job(job, cdb=None):
                 if stop.get("capture_raw"):
                     hit["raw"] = session.send("kn 12")
                 entry["hits"].append(hit)
-                if not keep_going:
-                    break
+            if keep_going and not entry.get("error") and not entry.get("note"):
+                try:
+                    session.send("g")
+                except Exception:
+                    pass
         try:
             session.send("bc *")
         except Exception:

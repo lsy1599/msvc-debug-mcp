@@ -2,7 +2,8 @@
 """cdbg - cdb 的 Python 封装入口。
 
 子命令：
-  run / session / probe / attach / dump / replay / hang / symbols / cdb
+  run / session / probe / crash / report / step / attach / dump / replay /
+  hang / symbols / version / selftest / cdb
 
 也兼容旧写法：
   python scripts/cdbg.py <exe> [--sym 目录] [--no-quit] [--cdb 路径] [程序参数...] -- "<命令>" ["<命令>"...]
@@ -12,7 +13,7 @@
 用法示例：
   python scripts/cdbg.py run app.exe --bp "app!main" --on-hit "dv /t /v; gc"
   python scripts/cdbg.py session app.exe
-  python scripts/cdbg.py probe app.exe --job probes.json --out result.json
+  python scripts/cdbg.py probe probes.json --out result.json
   python scripts/cdbg.py attach 1234 --cmd "~*k 8" --cmd qd
   python scripts/cdbg.py dump --pid 1234 --out C:\\temp\\hang.dmp
   python scripts/cdbg.py replay C:\\temp\\hang.dmp --cmd "kn 20"

@@ -8,7 +8,7 @@ import re
 DEFAULTS = {"frames": 12, "threads": 5, "modules": 10, "value_chars": 60}
 
 FRAME_RE = re.compile(
-    r"^\s*([0-9a-f]{2})\s+[0-9a-f`]{8,}\s+[0-9a-f`]{8,}\s+(\S+?)"
+    r"^\s*([0-9a-f]{2,3})\s+[0-9a-f`]{8,}\s+[0-9a-f`]{8,}\s+(\S+?)"
     r"(?:\+0x([0-9a-fA-F]+))?\s*(?:\[(.+?) @ (\d+)\])?\s*$")
 # ~*k 的帧没有帧号列，只有 Child-SP / RetAddr / Call Site
 FRAME_NONUM_RE = re.compile(
@@ -16,7 +16,7 @@ FRAME_NONUM_RE = re.compile(
     r"\s*(?:\[(.+?) @ (\d+)\])?\s*$")
 # 内联帧没有地址：29 (Inline Function) --------`--------  chain!invoke_main+0x22 [x.inl @ 78]
 FRAME_INLINE_RE = re.compile(
-    r"^\s*([0-9a-f]{2})\s+\(Inline Function\)\s+\S+\s+(\S+?)"
+    r"^\s*([0-9a-f]{2,3})\s+\(Inline Function\)\s+\S+\s+(\S+?)"
     r"(?:\+0x([0-9a-fA-F]+))?\s*(?:\[(.+?) @ (\d+)\])?\s*$")
 LOCAL_RE = re.compile(r"^\s*[0-9a-f`]{8,}\s+(.*?)\s+([\w~]+)\s*=\s*(.+)$")
 THREAD_RE = re.compile(r"Id:\s*[0-9a-f]+\.([0-9a-f]+)")
