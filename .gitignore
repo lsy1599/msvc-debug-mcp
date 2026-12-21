@@ -1,6 +1,6 @@
-# 调试器二进制，分发时单独打包，不进仓库
-cdb-x64/
-cdb-x86/
+# 调试器符号缓存（本机下载的 PDB），不入库
+cdb-x64/sym/
+cdb-x86/sym/
 
 # 测试编译产物与抓到的转储
 tests/build/
@@ -24,3 +24,15 @@ Thumbs.db
 *.exp
 *.lib
 *.idb
+
+# 仓库自带的 cdb 调试器，覆盖上面的 *.exe / *.pdb
+!cdb-x64/
+!cdb-x64/**
+!cdb-x86/
+!cdb-x86/**
+
+# 符号缓存仍不入库
+cdb-x64/sym/
+cdb-x64/sym/**
+cdb-x86/sym/
+cdb-x86/sym/**
