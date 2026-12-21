@@ -1,6 +1,20 @@
 # cdb 参考
 
-主流程见 [SKILL.md](SKILL.md)。这里是命令表、排障和边界。
+主流程见 [SKILL.md](SKILL.md)。这里是命令表、排障和边界。有 MCP 时优先用结构化工具；下面的 cdb 命令是 CLI 和 `debug_raw` 逃生口。
+
+## MCP 工具
+
+| 工具 | 作用 |
+|---|---|
+| `debug_launch` / `debug_attach` / `debug_open_dump` / `debug_close` | 开会话 / 结束会话 |
+| `debug_status` / `debug_modules` / `debug_reload` | 现场与符号 |
+| `debug_break` / `debug_breakpoints` / `debug_clear` | 断点 |
+| `debug_continue` / `debug_step` / `debug_interrupt` | 运行控制 |
+| `debug_stack` / `debug_threads` / `debug_locals` | 栈、线程、局部变量 |
+| `debug_eval` / `debug_inspect` / `debug_memory` | 求值、对象树、内存 |
+| `debug_raw` | 只读查看类命令的窄逃生口 |
+
+`debug_inspect` 用 `depth` / `max_items` / `offset` 控制展开。节点 `kind=cycle` 表示指针成环；`truncated=true` 表示还有未展开的下层或元素。
 
 ## 编译器、架构和 PDB
 

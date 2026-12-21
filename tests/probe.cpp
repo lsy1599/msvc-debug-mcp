@@ -2,11 +2,12 @@
 // 用法：probe.exe <mode> [参数]
 //   exit sleep <s> stdin spam prompt unicode args
 //   crash-av crash-throw crash-abort crash-stack crash-fpe
-//   loop deadlock threads deep <n> big <n>
+//   loop deadlock threads deep <n> big <n> structs
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <map>
 #include <string>
 #include <vector>
 #include <thread>
@@ -23,9 +24,56 @@ std::vector<int> g_big;
 std::string g_text = "\xE4\xB8\xAD\xE6\x96\x87 \xF0\x9F\x98\x80 error: 404";
 int g_deep_depth = 0;
 
+struct Item {
+    int id;
+    std::string name;
+    std::vector<int> scores;
+};
+
+struct Link {
+    int value;
+    Link *next;
+};
+
+struct Tree {
+    int value;
+    Tree *left;
+    Tree *right;
+};
+
+Item g_items[2];
+std::vector<Item> g_customers;
+std::map<std::string, std::vector<int> > g_graph;
+Link *g_list = nullptr;
+Tree *g_tree = nullptr;
+
 extern "C" __declspec(noinline) void anchor(int id_unit) {
     volatile int slot = id_unit;
     (void)slot;
+}
+
+__declspec(noinline) void fill_structs() {
+    g_items[0].id = 1;
+    g_items[0].name = "alpha";
+    g_items[0].scores = {90, 85, 77};
+    g_items[1].id = 2;
+    g_items[1].name = "beta";
+    g_items[1].scores = {60, 70};
+    g_customers.assign(g_items, g_items + 2);
+    g_graph["left"] = {1, 2};
+    g_graph["right"] = {3};
+
+    static Link c{3, nullptr};
+    static Link b{2, &c};
+    static Link a{1, &b};
+    c.next = &a;                 // 故意成环，给 inspect 环检测
+    g_list = &a;
+
+    static Tree leaf_l{2, nullptr, nullptr};
+    static Tree leaf_r{3, nullptr, nullptr};
+    static Tree root{1, &leaf_l, &leaf_r};
+    g_tree = &root;
+    anchor(12);
 }
 
 __declspec(noinline) void recurse_forever(int n) {
@@ -169,6 +217,10 @@ int main(int argc, char **argv) {
         for (int i = 0; i < n; ++i)
             g_big.push_back(i);
         anchor(8);
+        return 0;
+    }
+    if (!std::strcmp(mode, "structs")) {
+        fill_structs();
         return 0;
     }
 

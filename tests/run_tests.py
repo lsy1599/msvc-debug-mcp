@@ -101,7 +101,8 @@ def build_probe(arch="x64"):
 
 
 def ensure_probe():
-    if PROBE.exists():
+    src = HERE / "probe.cpp"
+    if PROBE.exists() and PROBE.stat().st_mtime >= src.stat().st_mtime:
         return PROBE
     return build_probe()
 
@@ -1263,6 +1264,215 @@ def t_probe_cli_timeout():
     check(doc["stops"][0]["hits"], "probe --timeout 没采到值：%s" % doc["stops"][0])
 
 
+def _debug_session():
+    sys.path.insert(0, str(SKILL / "scripts"))
+    from cdbkit.debug import DebugSession
+    return DebugSession()
+
+
+def t_parse_dx_unit():
+    sys.path.insert(0, str(SKILL / "scripts"))
+    from cdbkit.inspect import parse_dx, parse_number
+    tree = parse_dx(
+        'g_big            : { size=0x5 } [Type: std::vector<int,std::allocator<int> >]\n'
+        '    [0]              : 0 [Type: int]\n'
+        '    [1]              : 1 [Type: int]\n')
+    check(tree and tree["type"].startswith("std::vector"), tree)
+    check(len(tree["children"]) == 2, tree)
+    check(parse_number("0x5") == 5 and parse_number("0n6") == 6, "数字解析失败")
+
+
+def t_session_api_structs():
+    exe = need_probe()
+    sess = _debug_session()
+    try:
+        st = sess.launch(str(exe), args=["structs"], timeout=30)
+        check(st.get("ok") and st.get("alive"), st)
+        bp = sess.set_breakpoint("probe!anchor")
+        check(bp.get("ok") and not bp.get("deferred"), bp)
+        go = sess.cont(timeout=30)
+        check(go.get("stopped") and "anchor" in (go.get("location") or {}).get("symbol", ""), go)
+        customers = sess.inspect("g_customers", depth=3, max_items=8)
+        check(customers.get("ok"), customers)
+        node = customers["node"]
+        check(node.get("kind") == "container" and node.get("size") == 2, node)
+        item0 = node["children"][0]
+        names = {c["name"]: c for c in item0.get("children") or []}
+        check(names.get("name", {}).get("value") == "alpha", item0)
+        scores = names.get("scores", {})
+        check([c.get("value") for c in scores.get("children") or []] == ["90", "85", "77"],
+              scores)
+        graph = sess.inspect("g_graph", depth=3, max_items=8)["node"]
+        check(graph.get("kind") == "container" and graph.get("size") == 2, graph)
+        first = graph["children"][0]["children"]
+        keys = {c["name"]: c.get("value") for c in first}
+        check(keys.get("first") == "left", graph["children"][0])
+        page = sess.inspect("g_customers", depth=2, max_items=1, offset=1)["node"]
+        check(page.get("offset") == 1 and page["children"][0]["name"] == "[1]", page)
+        check(page.get("truncated"), page)
+    finally:
+        sess.close()
+
+
+def t_inspect_cycle_tree():
+    exe = need_probe()
+    sess = _debug_session()
+    try:
+        sess.launch(str(exe), args=["structs"], timeout=30)
+        sess.set_breakpoint("probe!anchor")
+        sess.cont(timeout=30)
+        linked = sess.inspect("g_list", depth=5, max_items=8)["node"]
+        check(linked.get("kind") == "pointer", linked)
+        # 走到环：第三跳 next 应标 cycle
+        hop = linked
+        seen_cycle = False
+        for _ in range(5):
+            kids = {c["name"]: c for c in hop.get("children") or []}
+            nxt = kids.get("next")
+            if not nxt:
+                break
+            if nxt.get("kind") == "cycle" or nxt.get("cycle"):
+                seen_cycle = True
+                break
+            hop = nxt
+        check(seen_cycle, linked)
+        tree = sess.inspect("g_tree", depth=3, max_items=8)["node"]
+        kids = {c["name"]: c for c in tree.get("children") or []}
+        check(kids.get("value", {}).get("value") == "1", tree)
+        left = {c["name"]: c for c in (kids.get("left") or {}).get("children") or []}
+        check(left.get("value", {}).get("value") == "2", tree)
+    finally:
+        sess.close()
+
+
+def t_session_condition_bp():
+    exe = need_probe()
+    sess = _debug_session()
+    try:
+        sess.launch(str(exe), args=["write-g"], timeout=30)
+        bp = sess.set_breakpoint("probe!bump", condition="g_sink >= 6")
+        check(bp.get("ok"), bp)
+        go = sess.cont(timeout=30)
+        check(go.get("stopped"), go)
+        sink = sess.eval("g_sink")
+        check(sink.get("ok") and "6" in str(sink.get("value")), sink)
+    finally:
+        sess.close()
+
+
+def _mcp_rpc(proc, method, params=None, msg_id=1):
+    msg = {"jsonrpc": "2.0", "id": msg_id, "method": method}
+    if params is not None:
+        msg["params"] = params
+    proc.stdin.write(json.dumps(msg) + "\n")
+    proc.stdin.flush()
+    line = proc.stdout.readline()
+    check(line, "MCP 没有返回")
+    return json.loads(line)
+
+
+def _mcp_call(proc, name, args=None, msg_id=1):
+    reply = _mcp_rpc(proc, "tools/call",
+                     {"name": name, "arguments": args or {}}, msg_id)
+    result = reply.get("result") or {}
+    text = ((result.get("content") or [{}])[0]).get("text") or "{}"
+    return json.loads(text), bool(result.get("isError"))
+
+
+def t_mcp_session():
+    exe = need_probe()
+    proc = subprocess.Popen(
+        [sys.executable, str(SKILL / "scripts" / "cdb_mcp.py")],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8")
+    try:
+        init = _mcp_rpc(proc, "initialize", {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"},
+        }, 1)
+        check(init.get("result", {}).get("serverInfo", {}).get("name") == "msvc-cdb-debug",
+              init)
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0",
+                                     "method": "notifications/initialized"}) + "\n")
+        proc.stdin.flush()
+        tools = _mcp_rpc(proc, "tools/list", {}, 2)["result"]["tools"]
+        names = {t["name"] for t in tools}
+        for need in ("debug_launch", "debug_break", "debug_continue",
+                     "debug_inspect", "debug_close"):
+            check(need in names, "缺少工具 %s" % need)
+        launched, err = _mcp_call(proc, "debug_launch",
+                                  {"exe": str(exe), "args": ["structs"],
+                                   "timeout": 30}, 3)
+        check(launched.get("ok") and not err, launched)
+        bp, err = _mcp_call(proc, "debug_break", {"location": "probe!anchor"}, 4)
+        check(bp.get("ok") and not err, bp)
+        go, err = _mcp_call(proc, "debug_continue", {"timeout": 30}, 5)
+        check(go.get("stopped") and not err, go)
+        stack, err = _mcp_call(proc, "debug_stack", {"max_frames": 4}, 6)
+        check(stack.get("ok") and stack.get("frames"), stack)
+        ins, err = _mcp_call(proc, "debug_inspect",
+                             {"expr": "g_customers", "depth": 3, "max_items": 4}, 7)
+        check(ins.get("ok") and not err, ins)
+        item = ins["node"]["children"][0]
+        fields = {c["name"]: c.get("value") for c in item.get("children") or []}
+        check(fields.get("name") == "alpha", item)
+        closed, err = _mcp_call(proc, "debug_close", {}, 8)
+        check(closed.get("ok") and not err, closed)
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def t_mcp_dump_roundtrip():
+    exe = need_probe()
+    dmp = BUILD / "mcp.dmp"
+    if dmp.exists():
+        dmp.unlink()
+    sess = _debug_session()
+    try:
+        sess.launch(str(exe), args=["crash-av"], timeout=30)
+        go = sess.cont(timeout=30)
+        check(go.get("stopped") or go.get("exited") or go.get("reason") == "exception", go)
+        # 崩溃后会话可能还在；直接让 CLI 抓 dump 更稳
+    finally:
+        sess.close()
+    rc, out, err = run_cdbg(["crash", str(exe), "--app", "crash-av",
+                             "--dump", str(dmp)], timeout=90)
+    check(dmp.exists(), "dump 没生成：%s %s" % (out[-200:], err[-200:]))
+    proc = subprocess.Popen(
+        [sys.executable, str(SKILL / "scripts" / "cdb_mcp.py")],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8")
+    try:
+        _mcp_rpc(proc, "initialize", {
+            "protocolVersion": "2024-11-05", "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"},
+        }, 1)
+        opened, err = _mcp_call(proc, "debug_open_dump",
+                                {"path": str(dmp), "timeout": 30}, 2)
+        check(opened.get("ok") and not err, opened)
+        stack, err = _mcp_call(proc, "debug_stack", {"max_frames": 8}, 3)
+        check(stack.get("ok") and stack.get("frames"), stack)
+        _mcp_call(proc, "debug_close", {}, 4)
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            proc.kill()
+
+
 TESTS = [
     ("A", t_exit_clean), ("A", t_bad_exe), ("A", t_session_bad_exe),
     ("A", t_crash_av), ("A", t_crash_throw), ("A", t_crash_abort),
@@ -1303,6 +1513,9 @@ TESTS = [
     ("O", t_arm64_rejected), ("O", t_session_line_bp), ("O", t_probe_line_bp),
     ("O", t_attach_name_x86), ("O", t_probe_explicit_cdb), ("O", t_probe_hits),
     ("O", t_probe_cli_timeout),
+    ("P", t_parse_dx_unit), ("P", t_session_api_structs),
+    ("P", t_inspect_cycle_tree), ("P", t_session_condition_bp),
+    ("P", t_mcp_session), ("P", t_mcp_dump_roundtrip),
 ]
 
 
