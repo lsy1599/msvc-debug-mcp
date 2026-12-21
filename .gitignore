@@ -1,4 +1,4 @@
-# 调试器符号缓存（本机下载的 PDB），不入库
+# 本机符号缓存：含系统 PDB，也含本机项目/测试 PDB，且跟具体 DLL 版本绑定
 cdb-x64/sym/
 cdb-x86/sym/
 
@@ -31,7 +31,7 @@ Thumbs.db
 !cdb-x86/
 !cdb-x86/**
 
-# 符号缓存仍不入库
+# 上面的反忽略之后，符号缓存仍排除
 cdb-x64/sym/
 cdb-x64/sym/**
 cdb-x86/sym/
