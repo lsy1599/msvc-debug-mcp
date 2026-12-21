@@ -36,10 +36,12 @@ description: 用 cdb 调试 MSVC 构建的 Windows exe/dll，无需 Visual Studi
 1. `debug_launch` / `debug_attach` / `debug_open_dump`
 2. `debug_status`：确认停住、符号是否加载（`symbols_ok`）
 3. `debug_break`：`location` 用 `app!func` 或 `file.cpp:12`；条件写 C++ 表达式，例如 `g_sink >= 6`
-4. `debug_continue` 或 `debug_step`
-5. `debug_stack` → `debug_locals` → 需要时 `debug_inspect`
+4. `debug_continue` 或 `debug_step`。GUI 要边跑边点界面时，用 `debug_continue wait=false`，操作完再 `debug_wait`
+5. 先 `debug_snapshot` 看停在哪；再 `debug_inspect`。多个标量一次用 `debug_eval` 的 `exprs`
 6. 换线程/帧：在 `debug_stack` / `debug_locals` 里传 `thread` / `frame`
 7. `debug_close`
+
+算法中间值当 print 探针用，不要改 C++：同一会话里 `debug_break` → `debug_continue` → `debug_eval` / `debug_inspect` 打印当前值，思考后再下新断点看下一个量。目标只启动一次。
 
 `debug_inspect` 参数：`expr`、`depth`（默认 3）、`max_items`（默认 24）、`offset`（分页）。返回节点含 `kind`：`scalar` / `string` / `struct` / `container` / `pointer` / `cycle` / `opaque` / `error`。`truncated=true` 表示还有下层或更多元素；`inferred=true` 表示布局是推断的。
 
@@ -52,6 +54,7 @@ DLL 源码行断点：先 `debug_reload`，模块名带扩展名，例如 `demo.
 - `kind=error` / `eval_failed`：表达式不对，或当前帧没有这个符号。换帧，或先 `debug_locals`。
 - 局部变量是 `0xcccccccc`：断在函数入口，参数还没落栈。改断在函数内某一行，或 `debug_step`。
 - `optimized away` / `<unavailable>`：优化构建。换 Debug，或只看未优化的帧。
+- `debug_continue` 超时后 `reason=interrupt`：这是打断，不是用户断点。工具会离开 `DbgBreakPoint` 注入线程，回到目标自己的线程再看栈和局部变量。
 
 不要自己拼 cdb 条件断点。`debug_break` 的 `condition` 收 C++ 表达式。原始命令只在结构化工具不够时用 `debug_raw`。
 

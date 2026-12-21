@@ -232,7 +232,91 @@ class Inspector(object):
         expr = (expr or "").strip()
         if not expr:
             return _node(error="空表达式", kind="error")
+        raw = _dx(self.session, expr, self.depth)
+        tree = parse_dx(raw)
+        if tree and (tree.get("type") or tree.get("children")):
+            return self._from_parsed(expr, expr, tree, self.depth)
         return self._walk(expr, expr, self.depth)
+
+    def _from_parsed(self, expr, name, tree, depth):
+        typ = (tree.get("type") or "").strip()
+        value = report.clip(tree.get("value") or "", 120)
+        if _is_string_type(typ) or typ in ("QString",):
+            return self._string(expr, name, typ, value, "")
+        tplain = _norm_type(typ)
+        if tplain.startswith(("QList", "QVector", "QQueue", "QStack", "QMap", "QHash")):
+            return self._walk(expr, name, depth)
+        if _is_ptr(typ):
+            return self._walk(expr, name, depth)
+        if tree.get("children") and self._is_container(tree, typ):
+            return self._container_from_tree(expr, name, typ, value, tree, depth)
+        if _looks_scalar(typ, value) and not tree.get("children"):
+            return _node(name=name, typ=typ, value=value, kind="scalar")
+        children = []
+        truncated = False
+        fields = [c for c in (tree.get("children") or [])
+                  if (c.get("name") or "") not in SKIP_NAMES]
+        field_cap = max(self.max_items, 64)
+        if len(fields) > field_cap:
+            fields = fields[:field_cap]
+            truncated = True
+        for child in fields:
+            cname = (child.get("name") or "").strip()
+            if not cname or cname.startswith("[<"):
+                continue
+            cexpr = _child_expr(expr, cname, typ)
+            if depth > 0 and (child.get("children") or not _looks_scalar(
+                    child.get("type"), child.get("value"))):
+                walked = self._from_parsed(cexpr, cname, child, depth - 1)
+            elif depth > 0:
+                walked = _node(name=cname, typ=child.get("type") or "",
+                               value=child.get("value") or "", kind="scalar")
+            else:
+                walked = _node(name=cname, typ=child.get("type") or "",
+                               value=child.get("value") or "",
+                               kind="opaque", truncated=True)
+                truncated = True
+            if child.get("offset"):
+                walked["offset"] = int(child["offset"], 16)
+            children.append(walked)
+        kind = "struct" if children else (
+            "scalar" if _looks_scalar(typ, value) else "opaque")
+        node = _node(name=name, typ=typ, value=value or ("{…}" if children else "—"),
+                     kind=kind, children=children)
+        if truncated:
+            node["truncated"] = True
+        return node
+
+    def _container_from_tree(self, expr, name, typ, value, tree, depth):
+        size = parse_number((SIZE_RE.search(tree.get("value") or value or "")
+                             or [None, None])[1] if SIZE_RE.search(
+                                 tree.get("value") or value or "") else None)
+        items = [c for c in (tree.get("children") or [])
+                 if INDEX_RE.match(c.get("name") or "")]
+        if size is None:
+            size = len(items)
+        start = self.offset
+        end = min(size, start + self.max_items) if size is not None else start + self.max_items
+        children = []
+        truncated = False
+        sliced = items[start:end]
+        if start > 0 or (size is not None and end < size) or len(items) > len(sliced):
+            truncated = True
+        for child in sliced:
+            cname = child.get("name") or ""
+            idx = cname[1:-1] if INDEX_RE.match(cname) else cname
+            cexpr = "%s[%s]" % (expr, idx)
+            if child.get("children") or not _looks_scalar(child.get("type"), child.get("value")):
+                children.append(self._from_parsed(cexpr, cname, child, max(depth - 1, 0)))
+            else:
+                children.append(_node(name=cname, typ=child.get("type") or "",
+                                      value=child.get("value") or "", kind="scalar"))
+        node = _node(name=name, typ=typ or tree.get("type") or "",
+                     value=tree.get("value") or value, kind="container",
+                     children=children, size=size, offset=start)
+        if truncated:
+            node["truncated"] = True
+        return node
 
     def _walk(self, expr, name, depth):
         raw = _dx(self.session, expr, 1 if depth > 0 else 0)

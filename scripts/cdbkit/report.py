@@ -20,6 +20,7 @@ FRAME_INLINE_RE = re.compile(
     r"(?:\+0x([0-9a-fA-F]+))?\s*(?:\[(.+?) @ (\d+)\])?\s*$")
 LOCAL_RE = re.compile(r"^\s*[0-9a-f`]{8,}\s+(.*?)\s+([\w~]+)\s*=\s*(.+)$")
 THREAD_RE = re.compile(r"Id:\s*[0-9a-f]+\.([0-9a-f]+)")
+THREAD_INDEX_RE = re.compile(r"^([.#\s]*)(\d+)\s+Id:")
 # lm 行：地址地址 模块名 [标志列] (符号状态) 路径
 MODULE_RE = re.compile(
     r"^\s*[0-9a-f`]{8,}\s+[0-9a-f`]{8,}\s+(\S+)"
@@ -80,7 +81,12 @@ def parse_threads(text):
     for line in text.splitlines():
         m = THREAD_RE.search(line)
         if m and "Suspend:" in line:
-            cur = {"id": m.group(1), "top": ""}
+            idx = THREAD_INDEX_RE.match(line)
+            marks = idx.group(1) if idx else ""
+            cur = {"id": m.group(1), "top": "",
+                   "index": int(idx.group(2)) if idx else len(threads),
+                   "current": "." in marks,
+                   "event": "#" in marks}
             threads.append(cur)
             continue
         if cur and not cur["top"]:

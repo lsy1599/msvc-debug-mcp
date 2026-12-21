@@ -41,7 +41,7 @@ python tests\run_tests.py --no-build :: 复用上次编译的 probe.exe
 | M 工具链 | 3 | MSVC 工具集矩阵、`--cdb` 位置、x86 数据断点 |
 | N 架构 | 4 | 架构错配、dump 架构标签、dump 自动选调试器、报告 debugger 字段 |
 | O 行为缺口 | 7 | ARM64 拒绝、session/probe 源码行断点、按名附加 x86、probe 显式 `--cdb`、`hits` 采集、probe `--timeout` |
-| P MCP/结构 | 6 | dx 解析、会话 inspect 嵌套 STL/map、链表环与树、条件断点、MCP 会话、MCP 打开 dump |
+| P MCP/结构 | 10 | dx 解析、会话 inspect 嵌套 STL/map、链表环与树、条件断点、MCP 会话、stdio 握手、MCP 探针回路、异步 continue 与 snapshot、超时打断后回到业务线程、MCP 打开 dump |
 
 `probe.cpp` 的模式：`exit sleep stdin spam spam-unicode prompt unicode args crash-av crash-throw crash-abort crash-stack crash-fpe loop deadlock threads deep <n> write-g big <n> structs`。
 

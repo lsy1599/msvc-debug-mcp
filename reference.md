@@ -9,12 +9,17 @@
 | `debug_launch` / `debug_attach` / `debug_open_dump` / `debug_close` | 开会话 / 结束会话 |
 | `debug_status` / `debug_modules` / `debug_reload` | 现场与符号 |
 | `debug_break` / `debug_breakpoints` / `debug_clear` | 断点 |
-| `debug_continue` / `debug_step` / `debug_interrupt` | 运行控制 |
+| `debug_continue` / `debug_wait` / `debug_step` / `debug_interrupt` | 运行控制。GUI 用 `wait=false` 再 `debug_wait` |
+| `debug_snapshot` | 一次取状态、栈、局部变量 |
 | `debug_stack` / `debug_threads` / `debug_locals` | 栈、线程、局部变量 |
 | `debug_eval` / `debug_inspect` / `debug_memory` | 求值、对象树、内存 |
 | `debug_raw` | 只读查看类命令的窄逃生口 |
 
 `debug_inspect` 用 `depth` / `max_items` / `offset` 控制展开。节点 `kind=cycle` 表示指针成环；`truncated=true` 表示还有未展开的下层或元素。
+
+算法中间值按 print 探针用：同一会话里反复 `debug_break` → `debug_continue` → `debug_eval` / `debug_inspect`。不要为每个新变量重新 `debug_launch`。
+
+GUI 或事件循环里 `debug_continue` 超时会打断目标。`reason=interrupt`，当前线程会从 `DbgBreakPoint` 注入线程切回目标线程。`debug_threads` 带 `index` / `current` / `event`。
 
 ## 编译器、架构和 PDB
 

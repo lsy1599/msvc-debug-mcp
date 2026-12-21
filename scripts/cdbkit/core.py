@@ -540,7 +540,7 @@ class Session(object):
                 remaining = deadline - time.time()
                 if remaining <= 0:
                     raise TimeoutError("等待 cdb 输出超时")
-                self._lock.wait(min(remaining, 0.2))
+                self._lock.wait(min(remaining, 0.05))
 
     def sync(self, timeout=None):
         """等第一条提示符，返回启动横幅。"""
@@ -555,17 +555,19 @@ class Session(object):
             self.target_pid()          # 提前拿到 pid，超时才好打断
         return text
 
-    def send(self, command):
-        """发一条命令，返回它的输出（到下一个提示符为止）。"""
+    def send_async(self, command):
+        """只把命令写给 cdb，不等提示符。给 GUI 继续跑、同时操作界面用。"""
         if self.proc.poll() is not None:
             raise RuntimeError("cdb 已退出")
         self.proc.stdin.write((command + "\n").encode("utf-8"))
         self.proc.stdin.flush()
+
+    def wait_prompt(self, timeout=None, command="g"):
+        """等到下一条提示符。超时且允许打断时，打断目标再等。"""
         try:
-            m = self._wait(PROMPT_RE, self.timeout)
+            m = self._wait(PROMPT_RE, timeout or self.timeout)
         except TimeoutError:
-            # 目标卡在死循环/死锁里时，g 永远等不到提示符：打断它
-            if not (self.interrupt_on_timeout and command.strip().startswith("g")):
+            if not (self.interrupt_on_timeout and str(command).strip().startswith("g")):
                 raise
             if not self.interrupt():
                 raise
@@ -578,6 +580,11 @@ class Session(object):
             raise RuntimeError("cdb 在命令 %r 后退出" % command)
         text, self._buf = self._buf[:m.end()], self._buf[m.end():]
         return clean_output(text, command)
+
+    def send(self, command):
+        """发一条命令，返回它的输出（到下一个提示符为止）。"""
+        self.send_async(command)
+        return self.wait_prompt(self.timeout, command)
 
     def alive(self):
         return self.proc.poll() is None

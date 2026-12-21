@@ -29,12 +29,23 @@ Agent 先读 [SKILL.md](SKILL.md)。有 MCP 时走常驻会话；没有 MCP 时�
 
 ## MCP
 
-把下面这段写进客户端的 MCP 配置，路径换成本机 skill 根目录：
+stdio 主路径是换行分隔的 JSON-RPC。仍接受 Content-Length 帧。一次只持有一个调试会话。注册后需要重载 MCP 或新开对话，当前会话不会自动出现新工具。
+
+Grok Build TUI 写 `~/.grok/config.toml`：
+
+```toml
+[mcp_servers.msvc-cdb-debug]
+command = "python"
+args = ["C:/Users/simon/.zcode/skills/msvc-cdb-debug/scripts/cdb_mcp.py"]
+```
+
+Agents 窗口 / Cursor 兼容配置写 `~/.cursor/mcp.json`：
 
 ```json
 {
   "mcpServers": {
     "msvc-cdb-debug": {
+      "type": "stdio",
       "command": "python",
       "args": ["C:/Users/simon/.zcode/skills/msvc-cdb-debug/scripts/cdb_mcp.py"]
     }
@@ -42,7 +53,7 @@ Agent 先读 [SKILL.md](SKILL.md)。有 MCP 时走常驻会话；没有 MCP 时�
 }
 ```
 
-server 走 stdio，同时接受 NDJSON 和 Content-Length 帧。一次只持有一个调试会话。
+zcode 写 `~/.zcode/cli/config.json` 的 `mcp.servers.msvc-cdb-debug`。路径换成本机 skill 根目录。
 
 ## 跑
 

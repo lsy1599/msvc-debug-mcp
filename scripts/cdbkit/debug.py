@@ -79,6 +79,7 @@ class DebugSession(object):
         self._exited = False
         self._last_output = ""
         self._timeout = 60.0
+        self._running = False
 
     def alive(self):
         return bool(self.session) and self.session.alive() and not self._exited
@@ -87,8 +88,14 @@ class DebugSession(object):
         if not self.session or not self.session.alive():
             raise DebugError("no_session", "当前没有活动的调试会话")
 
-    def _send(self, command, timeout=None):
+    def _require_stopped(self):
         self._require()
+        if self._running:
+            raise DebugError("target_running",
+                             "目标正在运行，先 debug_wait 或 debug_interrupt")
+
+    def _send(self, command, timeout=None):
+        self._require_stopped()
         old = self.session.timeout
         if timeout is not None:
             self.session.timeout = timeout
@@ -242,7 +249,7 @@ class DebugSession(object):
         return _ok(closed=True, had_session=True)
 
     def reload(self, modules=None):
-        self._require()
+        self._require_stopped()
         mods = list(modules or [])
         if self.exe:
             base = _basename_reload(self.exe)
@@ -345,11 +352,84 @@ class DebugSession(object):
                    breakpoints=self.list_breakpoints()["breakpoints"],
                    output=report.clip(out, 120))
 
+    def _is_breakin_symbol(self, symbol):
+        low = (symbol or "").lower()
+        return "dbgbreakpoint" in low or "dbguiremotebreakin" in low
+
+    def _looks_interrupted(self, text):
+        low = (text or "").lower()
+        if "已中断" in (text or ""):
+            return True
+        if "dbguiremotebreakin" in low:
+            return True
+        # DbgBreakPoint 含子串 breakpoint，不能当成用户断点。
+        if "dbgbreakpoint" in low and "breakpoint" not in low.replace("dbgbreakpoint", ""):
+            return "break instruction" in low or "80000003" in low
+        return False
+
+    def _recover_interrupt_context(self):
+        """DebugBreakProcess 会把当前线程切到注入线程，切回目标自己的线程。"""
+        try:
+            frames = report.parse_frames(self._send("kn 0n1"))
+        except DebugError:
+            frames = []
+        top = ""
+        if frames:
+            top = frames[0].get("text") or frames[0].get("symbol") or ""
+        if not self._is_breakin_symbol(top):
+            return False
+        try:
+            listing = self._send("~")
+        except DebugError:
+            return False
+        indices = []
+        for line in listing.splitlines():
+            m = re.match(r"^[.#\s]*(\d+)\s+Id:", line)
+            if m:
+                indices.append(int(m.group(1)))
+        target = ""
+        if self.exe:
+            target = os.path.splitext(os.path.basename(self.exe))[0].lower()
+        chosen = None
+        fallback = None
+        order = [0] + [i for i in indices if i != 0]
+        for idx in order:
+            try:
+                self.select_thread(idx)
+                frames = report.parse_frames(self._send("kn 0n12"))
+            except DebugError:
+                continue
+            top = ""
+            if frames:
+                top = frames[0].get("text") or frames[0].get("symbol") or ""
+            if self._is_breakin_symbol(top):
+                continue
+            blob = " ".join(
+                ((f.get("text") or "") + " " + (f.get("symbol") or ""))
+                for f in frames).lower()
+            if fallback is None:
+                fallback = idx
+            if target and target in blob:
+                chosen = idx
+                break
+        pick = chosen if chosen is not None else fallback
+        if pick is None:
+            return False
+        try:
+            self.select_thread(pick)
+            self.select_frame(0)
+        except DebugError:
+            return False
+        return True
+
     def _stop_reason(self, output):
         text = output or ""
         low = text.lower()
         reason = "unknown"
-        if "breakpoint" in low:
+        if self._looks_interrupted(text):
+            reason = "interrupt"
+        elif re.search(r"breakpoint\s+\d+\s+hit", low) or (
+                "breakpoint" in low.replace("dbgbreakpoint", "")):
             reason = "breakpoint"
         elif "access violation" in low or "c0000005" in low:
             reason = "exception"
@@ -357,12 +437,10 @@ class DebugSession(object):
             reason = "step"
         elif not self.session or not self.session.alive():
             reason = "exited"
-        elif "已中断" in text:
-            reason = "interrupt"
         elif self.session and self.session.alive():
             reason = "break"
         exc = report.parse_exception(text)
-        if not exc.get("code"):
+        if not exc.get("code") and reason in ("unknown", "break", "exception"):
             try:
                 exc = report.parse_exception(self._send(".exr -1"))
             except DebugError:
@@ -371,7 +449,7 @@ class DebugSession(object):
             if reason == "unknown":
                 reason = "exception"
         frames = report.parse_frames(text)
-        if not frames:
+        if not frames and reason != "interrupt":
             try:
                 frames = report.parse_frames(self._send("kn 0n1"))
             except DebugError:
@@ -388,26 +466,77 @@ class DebugSession(object):
             "output": report.clip(text, 400),
         }
 
-    def cont(self, timeout=None):
+    def _finish_stop(self, out):
+        self._running = False
+        self._at_start = False
+        if not self.session.alive():
+            self._exited = True
+            return _ok(stopped=False, exited=True, running=False, reason="exited",
+                       output=report.clip(out, 400))
+        stop = self._stop_reason(out)
+        recovered = False
+        if stop.get("reason") == "interrupt" or self._is_breakin_symbol(
+                (stop.get("location") or {}).get("symbol")):
+            recovered = self._recover_interrupt_context()
+            if recovered:
+                try:
+                    frames = report.parse_frames(self._send("kn 0n1"))
+                except DebugError:
+                    frames = []
+                top = frames[0] if frames else {}
+                stop["location"] = {
+                    "symbol": top.get("text") or top.get("symbol") or "",
+                    "file": top.get("file") or "",
+                    "line": top.get("line"),
+                }
+                stop["reason"] = "interrupt"
+        stop.update({"ok": True, "stopped": True, "exited": False,
+                     "running": False, "thread_recovered": recovered})
+        return stop
+
+    def cont(self, timeout=None, wait=True):
         self._require()
         if self.mode == "dump":
             raise DebugError("dump_session", "dump 会话不能 continue")
+        if self._running:
+            if wait:
+                return self.wait(timeout=timeout)
+            return _ok(running=True, stopped=False, reason="running")
+        if not wait:
+            try:
+                self.session.send_async("g")
+            except Exception as exc:
+                self._exited = True
+                raise DebugError("session_ended", str(exc))
+            self._running = True
+            self._at_start = False
+            return _ok(running=True, stopped=False, reason="running")
         try:
             out = self._send("g", timeout=timeout or self._timeout)
         except DebugError as exc:
             if exc.code == "session_ended":
                 self._exited = True
-                return _ok(stopped=False, exited=True, reason="exited",
+                return _ok(stopped=False, exited=True, running=False, reason="exited",
                            output=report.clip(self._last_output, 400))
             raise
-        self._at_start = False
-        if not self.session.alive():
+        return self._finish_stop(out)
+
+    def wait(self, timeout=None):
+        self._require()
+        if not self._running:
+            st = self.status()
+            st.update({"stopped": True, "running": False})
+            return st
+        try:
+            out = self.session.wait_prompt(timeout or self._timeout, "g")
+        except TimeoutError:
+            raise DebugError("timeout", "等待 cdb 输出超时：g")
+        except Exception as exc:
             self._exited = True
-            return _ok(stopped=False, exited=True, reason="exited",
-                       output=report.clip(out, 400))
-        stop = self._stop_reason(out)
-        stop.update({"ok": True, "stopped": True, "exited": False})
-        return stop
+            self._running = False
+            raise DebugError("session_ended", str(exc))
+        self._last_output = out
+        return self._finish_stop(out)
 
     def step(self, mode="over", count=1):
         self._require()
@@ -438,9 +567,28 @@ class DebugSession(object):
 
     def interrupt(self):
         self._require()
+        if self._running:
+            if not self.session.interrupt():
+                raise DebugError("interrupt_failed", "无法打断目标进程")
+            try:
+                out = self.session.wait_prompt(15, "g")
+            except Exception as exc:
+                raise DebugError("interrupt_failed", str(exc))
+            self._last_output = out
+            stop = self._finish_stop(out)
+            stop["reason"] = "interrupt"
+            return stop
         if not self.session.interrupt():
             raise DebugError("interrupt_failed", "无法打断目标进程")
-        return self.status()
+        try:
+            self._send("~")
+        except DebugError:
+            pass
+        recovered = self._recover_interrupt_context()
+        st = self.status()
+        st["reason"] = "interrupt"
+        st["thread_recovered"] = recovered
+        return st
 
     def select_thread(self, thread):
         self._require()
@@ -466,7 +614,15 @@ class DebugSession(object):
 
     def threads(self, max_threads=32):
         self._require()
-        rows = report.parse_threads(self._send("~*k 2"))
+        listing = self._send("~")
+        stacks = self._send("~*k 2")
+        rows = report.parse_threads(listing)
+        tops = {t.get("id"): t.get("top") for t in report.parse_threads(stacks)}
+        if not rows:
+            rows = report.parse_threads(stacks)
+        for row in rows:
+            if not row.get("top"):
+                row["top"] = tops.get(row.get("id") or "", "")
         n = int(max_threads or 32)
         return _ok(thread_total=len(rows), threads=rows[:n],
                    truncated=len(rows) > n)
@@ -480,22 +636,38 @@ class DebugSession(object):
         rows = report.parse_locals(self._send("dv /t /v"))
         return _ok(locals=rows)
 
-    def eval(self, expr):
-        self._require()
-        expr = (expr or "").strip()
-        if not expr:
+    def eval(self, expr=None, exprs=None):
+        self._require_stopped()
+        items = []
+        if exprs:
+            items = [str(x).strip() for x in exprs if str(x).strip()]
+        elif expr:
+            items = [str(expr).strip()]
+        if not items:
             raise DebugError("bad_args", "表达式为空")
-        item = report.eval_watch(self.session, expr, 200, 24, 3)
-        if item.get("error"):
-            return {"ok": False, "error": {"code": "eval_failed",
-                                           "message": item["error"]},
-                    "expr": expr}
-        return _ok(expr=expr, type=item.get("type") or "",
-                   value=item.get("value") or "",
-                   expand=item.get("expand") or "")
+        values = []
+        for one in items:
+            item = report.eval_watch(self.session, one, 200, 24, 3)
+            if item.get("error"):
+                values.append({"ok": False, "expr": one,
+                               "error": {"code": "eval_failed",
+                                         "message": item["error"]}})
+            else:
+                values.append({"ok": True, "expr": one,
+                               "type": item.get("type") or "",
+                               "value": item.get("value") or "",
+                               "expand": item.get("expand") or ""})
+        if len(values) == 1 and not exprs:
+            one = values[0]
+            if not one.get("ok"):
+                return {"ok": False, "error": one["error"], "expr": one["expr"]}
+            return _ok(expr=one["expr"], type=one["type"],
+                       value=one["value"], expand=one["expand"])
+        failed = [v for v in values if not v.get("ok")]
+        return _ok(values=values, failed=len(failed))
 
     def inspect(self, expr, depth=3, max_items=24, offset=0):
-        self._require()
+        self._require_stopped()
         node = inspect_mod.inspect(self.session, expr, depth=depth,
                                    max_items=max_items, offset=offset)
         if node.get("kind") == "error":
@@ -526,9 +698,16 @@ class DebugSession(object):
 
     def status(self):
         if not self.session or not self.session.alive():
-            return _ok(alive=False, exited=True, mode=self.mode,
+            return _ok(alive=False, exited=True, running=False, mode=self.mode,
                        exe=self.exe, pid=self.pid, dump=self.dump,
                        debugger=self.debugger, arch=self.arch)
+        if self._running:
+            return _ok(alive=True, exited=False, running=True, stopped=False,
+                       mode=self.mode, exe=self.exe,
+                       pid=self.pid or (self.session.target_pid()
+                                        if self.session else None),
+                       dump=self.dump, debugger=self.debugger, arch=self.arch,
+                       bits=self.bits, wow64=self.wow64, at_start=False)
         frames = []
         try:
             frames = report.parse_frames(self._send("kn 0n1"))
@@ -562,7 +741,8 @@ class DebugSession(object):
                     symbols_ok = "private pdb" in (hit[0].get("state") or "")
         except DebugError:
             pass
-        return _ok(alive=True, exited=False, mode=self.mode, exe=self.exe,
+        return _ok(alive=True, exited=False, running=False, stopped=True,
+                   mode=self.mode, exe=self.exe,
                    pid=self.pid or (self.session.target_pid()
                                     if self.session else None),
                    dump=self.dump, debugger=self.debugger, arch=self.arch,
@@ -571,6 +751,13 @@ class DebugSession(object):
                              "file": top.get("file") or "",
                              "line": top.get("line")},
                    symbols_ok=symbols_ok, at_start=self._at_start)
+
+    def snapshot(self, max_frames=8):
+        self._require_stopped()
+        st = self.status()
+        st["stack"] = self.stack(max_frames=max_frames).get("frames") or []
+        st["locals"] = self.locals().get("locals") or []
+        return st
 
     def raw(self, command):
         """窄逃生口：只允许只读/查看类命令。"""

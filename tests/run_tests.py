@@ -1399,6 +1399,7 @@ def t_mcp_session():
         tools = _mcp_rpc(proc, "tools/list", {}, 2)["result"]["tools"]
         names = {t["name"] for t in tools}
         for need in ("debug_launch", "debug_break", "debug_continue",
+                     "debug_wait", "debug_snapshot",
                      "debug_inspect", "debug_close"):
             check(need in names, "缺少工具 %s" % need)
         launched, err = _mcp_call(proc, "debug_launch",
@@ -1429,6 +1430,141 @@ def t_mcp_session():
         except Exception:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def t_mcp_stdio_handshake():
+    """stdio 主路径必须是换行 JSON-RPC，stdout 不能夹日志。"""
+    proc = subprocess.Popen(
+        [sys.executable, str(SKILL / "scripts" / "cdb_mcp.py")],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8")
+    try:
+        init = _mcp_rpc(proc, "initialize", {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"},
+        }, 1)
+        check("result" in init, init)
+        check(init["result"].get("protocolVersion") == "2025-03-26", init)
+        check(init["result"].get("serverInfo", {}).get("name") == "msvc-cdb-debug",
+              init)
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0",
+                                     "method": "notifications/initialized"}) + "\n")
+        proc.stdin.flush()
+        listed = _mcp_rpc(proc, "tools/list", {}, 2)
+        names = {t["name"] for t in listed["result"]["tools"]}
+        check("debug_eval" in names and "debug_inspect" in names, names)
+        ping = _mcp_rpc(proc, "ping", {}, 3)
+        check(ping.get("result") == {}, ping)
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def t_mcp_probe_loop():
+    """同一会话里先打印 a，再下新断点打印 b，进程不能重启。"""
+    exe = need_probe()
+    proc = subprocess.Popen(
+        [sys.executable, str(SKILL / "scripts" / "cdb_mcp.py")],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8")
+    try:
+        _mcp_rpc(proc, "initialize", {
+            "protocolVersion": "2024-11-05", "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"},
+        }, 1)
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0",
+                                     "method": "notifications/initialized"}) + "\n")
+        proc.stdin.flush()
+        launched, err = _mcp_call(proc, "debug_launch",
+                                  {"exe": str(exe), "args": ["write-g"],
+                                   "timeout": 30}, 2)
+        check(launched.get("ok") and not err, launched)
+        pid = launched.get("pid")
+        check(pid, launched)
+        bp, err = _mcp_call(proc, "debug_break", {"location": "probe!bump"}, 3)
+        check(bp.get("ok") and not err, bp)
+        go, err = _mcp_call(proc, "debug_continue", {"timeout": 30}, 4)
+        check(go.get("stopped") and not err, go)
+        first, err = _mcp_call(proc, "debug_eval", {"expr": "g_sink"}, 5)
+        check(first.get("ok") and not err, first)
+        a = str(first.get("value") or "")
+        check(a != "", first)
+        go2, err = _mcp_call(proc, "debug_continue", {"timeout": 30}, 6)
+        check(go2.get("stopped") and not err, go2)
+        second, err = _mcp_call(proc, "debug_eval", {"expr": "g_sink"}, 7)
+        check(second.get("ok") and not err, second)
+        b = str(second.get("value") or "")
+        check(b != "" and b != a, "第二次探针应看到变化后的 g_sink：%s -> %s" % (a, b))
+        status, err = _mcp_call(proc, "debug_status", {}, 8)
+        check(status.get("ok") and not err, status)
+        check(status.get("pid") == pid, "探针回路重启了进程：%s -> %s" % (pid, status.get("pid")))
+        closed, err = _mcp_call(proc, "debug_close", {}, 9)
+        check(closed.get("ok") and not err, closed)
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def t_async_continue_snapshot():
+    """GUI 路径：continue 立刻返回，wait 等到断点，snapshot 一次取现场。"""
+    exe = need_probe()
+    sess = _debug_session()
+    try:
+        sess.launch(str(exe), args=["write-g"], timeout=30)
+        sess.set_breakpoint("probe!bump")
+        go = sess.cont(wait=False)
+        check(go.get("running") and not go.get("stopped"), go)
+        st = sess.status()
+        check(st.get("running"), st)
+        hit = sess.wait(timeout=30)
+        check(hit.get("stopped") and hit.get("reason") == "breakpoint", hit)
+        snap = sess.snapshot(max_frames=6)
+        check(snap.get("ok") and snap.get("stack"), snap)
+        vals = sess.eval(exprs=["g_sink", "1+1"])
+        check(vals.get("ok") and len(vals.get("values") or []) == 2, vals)
+    finally:
+        sess.close()
+
+
+def t_interrupt_recovers_thread():
+    """continue 超时打断后，不能停在 DbgBreakPoint 注入线程上。"""
+    exe = need_probe()
+    sess = _debug_session()
+    try:
+        sess.launch(str(exe), args=["loop"], timeout=20)
+        go = sess.cont(timeout=3)
+        check(go.get("stopped") and not go.get("exited"), go)
+        check(go.get("reason") == "interrupt", go)
+        loc = ((go.get("location") or {}).get("symbol") or "").lower()
+        check("dbgbreakpoint" not in loc and "dbguiremotebreakin" not in loc, go)
+        st = sess.status()
+        top = ((st.get("location") or {}).get("symbol") or "").lower()
+        check("dbgbreakpoint" not in top and "dbguiremotebreakin" not in top, st)
+        stack = sess.stack(max_frames=8)
+        blob = " ".join((f.get("text") or "") + " " + (f.get("symbol") or "")
+                        for f in (stack.get("frames") or [])).lower()
+        check("dbgbreakpoint" not in blob and "probe" in blob, stack)
+        threads = sess.threads()
+        check(any(t.get("current") for t in threads.get("threads") or []), threads)
+        check(not any(t.get("current") and "dbgbreakpoint" in (t.get("top") or "").lower()
+                      for t in threads.get("threads") or []), threads)
+    finally:
+        sess.close()
 
 
 def t_mcp_dump_roundtrip():
@@ -1515,7 +1651,10 @@ TESTS = [
     ("O", t_probe_cli_timeout),
     ("P", t_parse_dx_unit), ("P", t_session_api_structs),
     ("P", t_inspect_cycle_tree), ("P", t_session_condition_bp),
-    ("P", t_mcp_session), ("P", t_mcp_dump_roundtrip),
+    ("P", t_mcp_session), ("P", t_mcp_stdio_handshake),
+    ("P", t_mcp_probe_loop), ("P", t_async_continue_snapshot),
+    ("P", t_interrupt_recovers_thread),
+    ("P", t_mcp_dump_roundtrip),
 ]
 
 

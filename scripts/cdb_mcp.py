@@ -2,6 +2,7 @@
 """MSVC cdb 调试 MCP server（stdio JSON-RPC）。
 
 日志只写 stderr，stdout 专供协议。一次只持有一个 DebugSession。
+stdio 主路径是换行分隔的 JSON-RPC；仍接受 Content-Length 帧以便旧客户端接入。
 """
 
 import json
@@ -15,8 +16,9 @@ sys.path.insert(0, HERE)
 from cdbkit.debug import DebugError, DebugSession  # noqa: E402
 
 PROTOCOL = "2024-11-05"
+SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_NAME = "msvc-cdb-debug"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
 
 SESSION = DebugSession()
 
@@ -84,8 +86,15 @@ TOOLS = [
           "清除断点。不传 id 则清除全部。",
           {"id": {"type": "integer"}}),
     _tool("debug_continue",
-          "继续运行直到断点、异常、退出或超时。",
+          "继续运行。wait=false 时立刻返回，目标在后台跑，再用 debug_wait 等断点。",
+          {"timeout": {"type": "number"},
+           "wait": {"type": "boolean"}}),
+    _tool("debug_wait",
+          "等待异步 continue 停在断点、异常、退出或超时。",
           {"timeout": {"type": "number"}}),
+    _tool("debug_snapshot",
+          "一次取回状态、调用栈和局部变量，用来快速定位停在哪。",
+          {"max_frames": {"type": "integer"}}),
     _tool("debug_step",
           "源码级单步。mode: over / into / out。",
           {"mode": {"type": "string"},
@@ -106,9 +115,9 @@ TOOLS = [
           {"thread": {"type": "integer"},
            "frame": {"type": "integer"}}),
     _tool("debug_eval",
-          "求一个表达式的标量值。复杂对象请用 debug_inspect。",
-          {"expr": {"type": "string"}},
-          ["expr"]),
+          "求一个或多个表达式的标量值。复杂对象请用 debug_inspect。",
+          {"expr": {"type": "string"},
+           "exprs": {"type": "array", "items": {"type": "string"}}}),
     _tool("debug_inspect",
           "按 PDB / natvis / Qt 布局展开对象树。支持 depth、max_items、offset 分页。",
           {"expr": {"type": "string"},
@@ -168,7 +177,12 @@ def _call(name, args):
     if name == "debug_clear":
         return SESSION.clear_breakpoint(args.get("id"))
     if name == "debug_continue":
-        return SESSION.cont(timeout=args.get("timeout"))
+        wait = True if args.get("wait") is None else bool(args.get("wait"))
+        return SESSION.cont(timeout=args.get("timeout"), wait=wait)
+    if name == "debug_wait":
+        return SESSION.wait(timeout=args.get("timeout"))
+    if name == "debug_snapshot":
+        return SESSION.snapshot(max_frames=args.get("max_frames") or 8)
     if name == "debug_step":
         return SESSION.step(mode=args.get("mode") or "over",
                             count=args.get("count") or 1)
@@ -184,7 +198,7 @@ def _call(name, args):
         return SESSION.locals(thread=args.get("thread"),
                               frame=args.get("frame"))
     if name == "debug_eval":
-        return SESSION.eval(args.get("expr"))
+        return SESSION.eval(args.get("expr"), exprs=args.get("exprs"))
     if name == "debug_inspect":
         return SESSION.inspect(
             args.get("expr"), depth=args.get("depth") if args.get("depth") is not None else 3,
@@ -202,19 +216,28 @@ def _call(name, args):
 def _result_text(payload, is_error=False):
     return {
         "content": [{"type": "text",
-                     "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
+                     "text": json.dumps(payload, ensure_ascii=False,
+                                        separators=(",", ":"))}],
         "isError": bool(is_error),
     }
+
+
+def _negotiate_protocol(requested):
+    if requested in SUPPORTED_PROTOCOLS:
+        return requested
+    return PROTOCOL
 
 
 def handle(msg):
     method = msg.get("method")
     mid = msg.get("id")
     if method == "initialize":
+        params = msg.get("params") or {}
+        version = _negotiate_protocol(params.get("protocolVersion"))
         return {
             "jsonrpc": "2.0", "id": mid,
             "result": {
-                "protocolVersion": PROTOCOL,
+                "protocolVersion": version,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
             },
@@ -256,108 +279,70 @@ def handle(msg):
             "error": {"code": -32601, "message": "Method not found: %s" % method}}
 
 
-def _read_message(stdin):
-    """同时接受 Content-Length 帧和 NDJSON。"""
-    header = stdin.readline()
-    if not header:
+def _read_content_length(stdin, first_line):
+    length = int(first_line.split(b":", 1)[1].strip())
+    while True:
+        line = stdin.readline()
+        if line in (b"\r\n", b"\n", b""):
+            break
+    body = stdin.read(length)
+    if not body:
         return None
-    if header.lower().startswith("content-length:"):
-        length = int(header.split(":", 1)[1].strip())
-        while True:
-            line = stdin.readline()
-            if line in ("\r\n", "\n", ""):
-                break
-        body = stdin.read(length)
-        return json.loads(body)
-    line = header.strip()
-    if not line:
-        return _read_message(stdin)
-    return json.loads(line)
+    return json.loads(body.decode("utf-8"))
 
 
-def _write_message(stdout, msg, framed):
-    body = json.dumps(msg, ensure_ascii=False)
+def _write_message(msg, framed):
+    body = json.dumps(msg, ensure_ascii=False, separators=(",", ":"))
+    data = body.encode("utf-8")
+    if b"\n" in data or b"\r" in data:
+        raise ValueError("MCP stdout 消息不能含未转义换行")
+    out = sys.stdout.buffer
     if framed:
-        data = body.encode("utf-8")
-        stdout.write("Content-Length: %d\r\n\r\n" % len(data))
-        stdout.flush()
-        stdout.buffer.write(data)
-        stdout.buffer.flush()
+        out.write(("Content-Length: %d\r\n\r\n" % len(data)).encode("ascii"))
+        out.write(data)
     else:
-        stdout.write(body + "\n")
-        stdout.flush()
+        out.write(data + b"\n")
+    out.flush()
 
 
 def main():
-    stdin = sys.stdin
-    stdout = sys.stdout
-    framed = False
-    # 二进制读：先 peek 第一行判断帧格式
-    try:
-        first = stdin.buffer.readline()
-    except Exception:
-        first = b""
-    if not first:
-        return 0
-    if first.lower().startswith(b"content-length:"):
-        framed = True
-        length = int(first.split(b":", 1)[1].strip())
-        while True:
-            line = stdin.buffer.readline()
-            if line in (b"\r\n", b"\n", b""):
-                break
-        body = stdin.buffer.read(length)
-        pending = [json.loads(body.decode("utf-8"))]
-    else:
-        pending = [json.loads(first.decode("utf-8"))]
-
+    stdin = sys.stdin.buffer
+    framed = None
     while True:
-        if pending:
-            msg = pending.pop(0)
-        else:
-            try:
-                if framed:
-                    header = stdin.buffer.readline()
-                    if not header:
-                        break
-                    if not header.lower().startswith(b"content-length:"):
-                        continue
-                    length = int(header.split(b":", 1)[1].strip())
-                    while True:
-                        line = stdin.buffer.readline()
-                        if line in (b"\r\n", b"\n", b""):
-                            break
-                    body = stdin.buffer.read(length)
-                    msg = json.loads(body.decode("utf-8"))
-                else:
-                    line = stdin.buffer.readline()
-                    if not line:
-                        break
-                    text = line.decode("utf-8").strip()
-                    if not text:
-                        continue
-                    msg = json.loads(text)
-            except Exception as exc:
-                _log("mcp read error: %s" % exc)
-                break
+        try:
+            line = stdin.readline()
+        except Exception as exc:
+            _log("mcp read error: %s" % exc)
+            break
+        if not line:
+            break
+        try:
+            if framed is None:
+                framed = line.lower().startswith(b"content-length:")
+            if framed:
+                if not line.lower().startswith(b"content-length:"):
+                    continue
+                msg = _read_content_length(stdin, line)
+                if msg is None:
+                    break
+            else:
+                text = line.decode("utf-8").strip()
+                if not text:
+                    continue
+                msg = json.loads(text)
+        except Exception as exc:
+            _log("mcp read error: %s" % exc)
+            break
         try:
             reply = handle(msg)
         except Exception:
             _log(traceback.format_exc())
             reply = None
-            if msg.get("id") is not None:
+            if isinstance(msg, dict) and msg.get("id") is not None:
                 reply = {"jsonrpc": "2.0", "id": msg.get("id"),
                          "error": {"code": -32603, "message": "internal error"}}
         if reply is not None:
-            if framed:
-                data = json.dumps(reply, ensure_ascii=False).encode("utf-8")
-                stdout.buffer.write(
-                    ("Content-Length: %d\r\n\r\n" % len(data)).encode("ascii"))
-                stdout.buffer.write(data)
-                stdout.buffer.flush()
-            else:
-                stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
-                stdout.flush()
+            _write_message(reply, bool(framed))
     try:
         SESSION.close(kill=True)
     except Exception:
